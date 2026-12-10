@@ -593,3 +593,66 @@ func TestWeatherFlow_WarmCacheHitRPCs(t *testing.T) {
 		t.Fatalf("warm coord RPCs = (maps=%d, db=%d), want (maps=0, db=1)", geo.callCount(), repo.calls())
 	}
 }
+
+func TestGetCityLocation_LeaderCancelDoesNotFailWaiter(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+
+	geo := &mockGeocoder{
+		handler: func(ctx context.Context, r *gmaps.GeocodingRequest) ([]gmaps.GeocodingResult, error) {
+			close(started)
+			select {
+			case <-release:
+				if ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
+				return cityResult("Tokyo, Japan", 35.6762, 139.6503), nil
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		},
+	}
+	svc := newServiceWithGeocoder(geo)
+
+	leaderCtx, cancelLeader := context.WithCancel(t.Context())
+	leaderErrCh := make(chan error, 1)
+	go func() {
+		_, _, _, err := svc.GetCityLocation(leaderCtx, "Tokyo")
+		leaderErrCh <- err
+	}()
+
+	<-started
+
+	waiterResCh := make(chan struct {
+		city string
+		err  error
+	}, 1)
+	go func() {
+		city, _, _, err := svc.GetCityLocation(t.Context(), "tokyo")
+		waiterResCh <- struct {
+			city string
+			err  error
+		}{city: city, err: err}
+	}()
+
+	// Give the waiter a moment to attach to the in-flight singleflight call, then cancel leader.
+	time.Sleep(20 * time.Millisecond)
+	cancelLeader()
+
+	if err := <-leaderErrCh; !errors.Is(err, context.Canceled) {
+		t.Fatalf("leader GetCityLocation error = %v, want context.Canceled", err)
+	}
+
+	close(release)
+
+	res := <-waiterResCh
+	if res.err != nil {
+		t.Fatalf("waiter GetCityLocation error = %v, want nil", res.err)
+	}
+	if res.city != "Tokyo, Japan" {
+		t.Errorf("waiter GetCityLocation city = %q, want %q", res.city, "Tokyo, Japan")
+	}
+	if geo.callCount() != 1 {
+		t.Errorf("upstream Geocode call count = %d, want 1", geo.callCount())
+	}
+}

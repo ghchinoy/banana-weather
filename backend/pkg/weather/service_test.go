@@ -1,8 +1,11 @@
 package weather
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"log"
+	"strings"
 	"testing"
 	"time"
 
@@ -167,6 +170,35 @@ func TestGetWeatherFlow_DoesNotLeakSensitiveMapsError(t *testing.T) {
 	}
 	if errorMsg != "Failed to find city." {
 		t.Errorf("GetWeatherFlow(Atlantis) error event = %q, want sanitized %q", errorMsg, "Failed to find city.")
+	}
+}
+
+func TestGetWeatherFlow_OversizedCoordinates(t *testing.T) {
+	ctx := t.Context()
+	svc := NewService(&MockMapService{}, &MockGenAI{}, &MockStorage{}, &MockDB{})
+
+	origOut := log.Writer()
+	t.Cleanup(func() { log.SetOutput(origOut) })
+
+	var logBuf bytes.Buffer
+	log.SetOutput(&logBuf)
+
+	oversized := strings.Repeat("1", maxCoordLength+1)
+	var errorMsg string
+	callback := func(event, data string) {
+		if event == "error" {
+			errorMsg = data
+		}
+	}
+
+	if err := svc.GetWeatherFlow(ctx, "", oversized, "20", callback); err == nil {
+		t.Fatal("GetWeatherFlow(oversized lat) = nil, want error")
+	}
+	if errorMsg != "Invalid coordinates provided." {
+		t.Errorf("error event = %q, want %q", errorMsg, "Invalid coordinates provided.")
+	}
+	if strings.Contains(logBuf.String(), oversized) {
+		t.Errorf("oversized coordinate was logged: %q", logBuf.String())
 	}
 }
 

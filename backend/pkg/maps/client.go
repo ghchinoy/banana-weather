@@ -20,6 +20,9 @@ const (
 	DefaultCacheTTL = 24 * time.Hour
 	// DefaultCacheMaxEntries is the default maximum number of entries stored in the geocoding cache.
 	DefaultCacheMaxEntries = 4096
+	// defaultGeocodeTimeout bounds upstream Maps RPCs inside shared singleflight calls
+	// so a single caller cancelling cannot abort or leave an unbounded upstream request.
+	defaultGeocodeTimeout = 15 * time.Second
 )
 
 type geocoder interface {
@@ -220,7 +223,7 @@ func reverseGeocodeKey(lat, lng float64) string {
 func (s *Service) GetReverseGeocoding(ctx context.Context, lat, lng float64) (string, error) {
 	cacheKey := reverseGeocodeKey(lat, lng)
 	if cached, ok := s.cache.get(cacheKey); ok {
-		log.Printf("Reverse geocoding cache hit for lat: %f, lng: %f -> %s", lat, lng, cached.formattedAddress)
+		log.Printf("Reverse geocoding cache hit for lat: %f, lng: %f -> %q", lat, lng, cached.formattedAddress)
 		return cached.formattedAddress, nil
 	}
 
@@ -229,8 +232,11 @@ func (s *Service) GetReverseGeocoding(ctx context.Context, lat, lng float64) (st
 			return cached, nil
 		}
 
+		flightCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), defaultGeocodeTimeout)
+		defer cancel()
+
 		log.Printf("Reverse geocoding lat: %f, lng: %f", lat, lng)
-		r, err := s.client.Geocode(ctx, &maps.GeocodingRequest{
+		r, err := s.client.Geocode(flightCtx, &maps.GeocodingRequest{
 			LatLng: &maps.LatLng{Lat: lat, Lng: lng},
 		})
 		if err != nil {
@@ -287,7 +293,7 @@ func (s *Service) GetReverseGeocoding(ctx context.Context, lat, lng float64) (st
 			friendlyName = r[0].FormattedAddress
 		}
 
-		log.Printf("Reverse geocoding success: %s", friendlyName)
+		log.Printf("Reverse geocoding success: %q", friendlyName)
 		entry := geocodeCacheEntry{formattedAddress: friendlyName}
 		s.cache.set(cacheKey, entry)
 		return entry, nil
@@ -308,7 +314,7 @@ func (s *Service) GetReverseGeocoding(ctx context.Context, lat, lng float64) (st
 func (s *Service) GetCityLocation(ctx context.Context, city string) (string, float64, float64, error) {
 	cacheKey := normalizeCityKey(city)
 	if cached, ok := s.cache.get(cacheKey); ok {
-		log.Printf("Geocoding cache hit for city: %s -> %s", city, cached.formattedAddress)
+		log.Printf("Geocoding cache hit for city: %q -> %q", city, cached.formattedAddress)
 		return cached.formattedAddress, cached.lat, cached.lng, nil
 	}
 
@@ -317,8 +323,11 @@ func (s *Service) GetCityLocation(ctx context.Context, city string) (string, flo
 			return cached, nil
 		}
 
-		log.Printf("Geocoding city: %s", city)
-		r, err := s.client.Geocode(ctx, &maps.GeocodingRequest{
+		flightCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), defaultGeocodeTimeout)
+		defer cancel()
+
+		log.Printf("Geocoding city: %q", city)
+		r, err := s.client.Geocode(flightCtx, &maps.GeocodingRequest{
 			Address: city,
 		})
 		if err != nil {
@@ -326,7 +335,7 @@ func (s *Service) GetCityLocation(ctx context.Context, city string) (string, flo
 			return nil, err
 		}
 		if len(r) == 0 {
-			log.Printf("Geocoding found no results for: %s", city)
+			log.Printf("Geocoding found no results for: %q", city)
 			return nil, fmt.Errorf("city not found")
 		}
 
@@ -334,7 +343,7 @@ func (s *Service) GetCityLocation(ctx context.Context, city string) (string, flo
 		lat := r[0].Geometry.Location.Lat
 		lng := r[0].Geometry.Location.Lng
 
-		log.Printf("Geocoding success: %s (Lat: %f, Lng: %f)", formattedAddress, lat, lng)
+		log.Printf("Geocoding success: %q (Lat: %f, Lng: %f)", formattedAddress, lat, lng)
 
 		entry := geocodeCacheEntry{
 			formattedAddress: formattedAddress,
