@@ -6,8 +6,13 @@ import 'package:geolocator/geolocator.dart';
 import '../models/preset.dart';
 
 class WeatherProvider with ChangeNotifier {
+  WeatherProvider({http.Client Function()? clientFactory})
+      : _clientFactory = clientFactory ?? http.Client.new;
+
+  final http.Client Function() _clientFactory;
   String? _city;
   String? _imageBase64;
+  Uint8List? _imageBytes;
   String? _imageUrl; // For presets
   bool _isLoading = false;
   String? _error;
@@ -21,6 +26,7 @@ class WeatherProvider with ChangeNotifier {
 
   String? get city => _city;
   String? get imageBase64 => _imageBase64;
+  Uint8List? get imageBytes => _imageBytes;
   String? get imageUrl => _imageUrl;
   bool get isLoading => _isLoading;
   String? get error => _error;
@@ -55,6 +61,7 @@ class WeatherProvider with ChangeNotifier {
     _videoUrl = p.videoUrl;
     _lastUpdated = p.lastUpdated;
     _imageBase64 = null; // Clear generated image
+    _imageBytes = null;
     _isLoading = false;
     _error = null;
     _statusMessage = null;
@@ -63,9 +70,10 @@ class WeatherProvider with ChangeNotifier {
   }
 
   Future<void> fetchPresets() async {
+    final client = _clientFactory();
     try {
       final String baseUrl = kDebugMode ? 'http://localhost:8080' : '';
-      final response = await http.get(Uri.parse('$baseUrl/api/presets'));
+      final response = await client.get(Uri.parse('$baseUrl/api/presets'));
       if (response.statusCode == 200) {
         final List<dynamic> data = json.decode(response.body);
         _presets = data.map((json) => Preset.fromJson(json)).toList();
@@ -73,6 +81,8 @@ class WeatherProvider with ChangeNotifier {
       }
     } catch (e) {
       debugPrint("Failed to fetch presets: $e");
+    } finally {
+      client.close();
     }
   }
 
@@ -116,6 +126,7 @@ class WeatherProvider with ChangeNotifier {
     _videoUrl = null;
     _imageUrl = null; // Clear preset image
     _imageBase64 = null;
+    _imageBytes = null;
     _isPresetLoaded = false;
     notifyListeners();
 
@@ -135,7 +146,7 @@ class WeatherProvider with ChangeNotifier {
       final request = http.Request('GET', uri);
       request.headers['Accept'] = 'text/event-stream';
 
-      final client = http.Client();
+      final client = _clientFactory();
       _activeClient = client;
       final response = await client.send(request);
 
@@ -168,6 +179,11 @@ class WeatherProvider with ChangeNotifier {
           notifyListeners();
         },
         onDone: () {
+          if (_isLoading) {
+            _isLoading = false;
+            _statusMessage = null;
+            notifyListeners();
+          }
           _cancelActiveStream();
         },
       );
@@ -197,6 +213,7 @@ class WeatherProvider with ChangeNotifier {
           final jsonData = json.decode(data);
           _city = jsonData['city'];
           _imageBase64 = jsonData['image_base64']; // Null if missing
+          _imageBytes = _imageBase64 != null ? base64Decode(_imageBase64!) : null;
           _imageUrl = jsonData['image_url'];       // Null if missing
           
           if (jsonData['last_updated'] != null) {
