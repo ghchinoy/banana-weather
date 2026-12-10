@@ -17,26 +17,26 @@ func TestLoad(t *testing.T) {
 
 	cfg, err := Load()
 	if err != nil {
-		t.Fatalf("Load() error = %v, want nil", err)
+		t.Fatalf("Load(env=required+PORT=9090) error = %v, want nil", err)
 	}
 
 	if cfg.ProjectID != "test-project" {
-		t.Errorf("Load().ProjectID = %q, want %q", cfg.ProjectID, "test-project")
+		t.Errorf("Load(GOOGLE_CLOUD_PROJECT=%q).ProjectID = %q, want %q", "test-project", cfg.ProjectID, "test-project")
 	}
 	if cfg.BucketName != "test-bucket" {
-		t.Errorf("Load().BucketName = %q, want %q", cfg.BucketName, "test-bucket")
+		t.Errorf("Load(GENMEDIA_BUCKET=%q).BucketName = %q, want %q", "test-bucket", cfg.BucketName, "test-bucket")
 	}
 	if cfg.GoogleMapsKey != "test-key" {
-		t.Errorf("Load().GoogleMapsKey = %q, want %q", cfg.GoogleMapsKey, "test-key")
+		t.Errorf("Load(GOOGLE_MAPS_API_KEY=%q).GoogleMapsKey = %q, want %q", "test-key", cfg.GoogleMapsKey, "test-key")
 	}
 	if cfg.Port != "9090" {
-		t.Errorf("Load().Port = %q, want %q", cfg.Port, "9090")
+		t.Errorf("Load(PORT=%q).Port = %q, want %q", "9090", cfg.Port, "9090")
 	}
 	if cfg.GeminiImageModel != DefaultImageModel {
-		t.Errorf("Load().GeminiImageModel = %q, want %q", cfg.GeminiImageModel, DefaultImageModel)
+		t.Errorf("Load(GEMINI_IMAGE=%q).GeminiImageModel = %q, want %q", "", cfg.GeminiImageModel, DefaultImageModel)
 	}
 	if cfg.VeoVideoModel != DefaultVideoModel {
-		t.Errorf("Load().VeoVideoModel = %q, want %q", cfg.VeoVideoModel, DefaultVideoModel)
+		t.Errorf("Load(VEO_MODEL=%q).VeoVideoModel = %q, want %q", "", cfg.VeoVideoModel, DefaultVideoModel)
 	}
 }
 
@@ -47,7 +47,7 @@ func TestLoadMissingRequired(t *testing.T) {
 	os.Setenv("GOOGLE_CLOUD_PROJECT", "test-project")
 
 	if _, err := Load(); err == nil {
-		t.Error("Load() with missing required env vars = nil, want non-nil error")
+		t.Error("Load(GOOGLE_CLOUD_PROJECT only) error = nil, want non-nil error")
 	}
 }
 
@@ -130,13 +130,13 @@ func TestLoadLocationPrecedence(t *testing.T) {
 
 			cfg, err := Load()
 			if err != nil {
-				t.Fatalf("Load() failed: %v", err)
+				t.Fatalf("Load(image=%q, gcpLoc=%q, veo=%q) error = %v, want nil", tc.imageLocation, tc.googleCloudLoc, tc.veoLocation, err)
 			}
 			if cfg.ImageLocation != tc.wantImageLocation {
-				t.Errorf("ImageLocation = %q, want %q", cfg.ImageLocation, tc.wantImageLocation)
+				t.Errorf("Load(image=%q, gcpLoc=%q).ImageLocation = %q, want %q", tc.imageLocation, tc.googleCloudLoc, cfg.ImageLocation, tc.wantImageLocation)
 			}
 			if cfg.VideoLocation != tc.wantVideoLocation {
-				t.Errorf("VideoLocation = %q, want %q", cfg.VideoLocation, tc.wantVideoLocation)
+				t.Errorf("Load(gcpLoc=%q, veo=%q).VideoLocation = %q, want %q", tc.googleCloudLoc, tc.veoLocation, cfg.VideoLocation, tc.wantVideoLocation)
 			}
 		})
 	}

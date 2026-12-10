@@ -159,38 +159,38 @@ func TestHandleGetWeather_CacheMiss_SSEStream(t *testing.T) {
 
 	events := parseSSE(t, rec.Body.String())
 	if len(events) == 0 {
-		t.Fatal("expected SSE events, got none")
+		t.Fatal("HandleGetWeather(city=London) emitted 0 SSE events, want >= 1")
 	}
 
 	names := eventNames(events)
 	// Cache-miss should drive the full flow: image result then video.
 	if !containsInOrder(names, []string{"status", "result", "video"}) {
-		t.Fatalf("event sequence %v does not contain status -> result -> video", names)
+		t.Fatalf("HandleGetWeather(city=London) event sequence = %v, want subsequence [status result video]", names)
 	}
 
 	// The result event carries a JSON WeatherResponse for the generated image.
 	result, ok := firstEvent(events, "result")
 	if !ok {
-		t.Fatal("expected a result event")
+		t.Fatalf("HandleGetWeather(city=London) missing result event in sequence %v", names)
 	}
 	var resp weather.WeatherResponse
 	if err := json.Unmarshal([]byte(result.data), &resp); err != nil {
-		t.Fatalf("result data is not valid JSON WeatherResponse: %v (data=%q)", err, result.data)
+		t.Fatalf("HandleGetWeather(city=London) result data is not valid JSON WeatherResponse: %v (data=%q)", err, result.data)
 	}
 	if resp.City != "London, UK" {
-		t.Errorf("result city = %q, want %q", resp.City, "London, UK")
+		t.Errorf("HandleGetWeather(city=London) result city = %q, want %q", resp.City, "London, UK")
 	}
 	if resp.ImageBase64 != "base64data" {
-		t.Errorf("result image_base64 = %q, want %q", resp.ImageBase64, "base64data")
+		t.Errorf("HandleGetWeather(city=London) result image_base64 = %q, want %q", resp.ImageBase64, "base64data")
 	}
 
 	// The video event carries the public HTTPS URL derived from the gs:// URI.
 	video, ok := firstEvent(events, "video")
 	if !ok {
-		t.Fatal("expected a video event")
+		t.Fatalf("HandleGetWeather(city=London) missing video event in sequence %v", names)
 	}
 	if want := "https://storage.googleapis.com/bucket/video.mp4"; video.data != want {
-		t.Errorf("video data = %q, want %q", video.data, want)
+		t.Errorf("HandleGetWeather(city=London) video data = %q, want %q", video.data, want)
 	}
 
 	if genai.imageCalls != 1 {
@@ -231,19 +231,19 @@ func TestHandleGetWeather_CacheHit_SkipsGeneration(t *testing.T) {
 
 	result, ok := firstEvent(events, "result")
 	if !ok {
-		t.Fatalf("expected a result event, got sequence %v", names)
+		t.Fatalf("HandleGetWeather(city=Paris) missing result event in sequence %v", names)
 	}
 	var resp weather.WeatherResponse
 	if err := json.Unmarshal([]byte(result.data), &resp); err != nil {
-		t.Fatalf("result data is not valid JSON WeatherResponse: %v (data=%q)", err, result.data)
+		t.Fatalf("HandleGetWeather(city=Paris) result data is not valid JSON WeatherResponse: %v (data=%q)", err, result.data)
 	}
 	if resp.ImageURL != "http://cached/image.png" {
-		t.Errorf("result image_url = %q, want cached URL", resp.ImageURL)
+		t.Errorf("HandleGetWeather(city=Paris) result image_url = %q, want %q", resp.ImageURL, "http://cached/image.png")
 	}
 
 	// Cache hit must serve the cached video and never invoke generation.
 	if _, ok := firstEvent(events, "video"); !ok {
-		t.Errorf("expected a video event from cache, got sequence %v", names)
+		t.Errorf("HandleGetWeather(city=Paris) missing cached video event in sequence %v", names)
 	}
 	if genai.imageCalls != 0 {
 		t.Errorf("GenerateImage called %d times on cache hit, want 0", genai.imageCalls)
