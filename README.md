@@ -84,11 +84,11 @@ PORT=8080
 > because `GOOGLE_CLOUD_LOCATION` now routes to the image location only and no longer
 > affects video.
 
-### 3. Development
+### 4. Development
 *   **Run Local:** `./dev.sh`
 *   **Deploy:** `./deploy.sh`
 
-### 4. Utility Tools
+### 5. Utility Tools
 We have a unified CLI (`banana`) for admin tasks, content generation, and maintenance.
 
 See the [CLI Documentation](backend/cmd/banana/README.md) for full usage details.
