@@ -6,6 +6,8 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:frontend/providers/theme_provider.dart';
 import 'package:frontend/providers/weather_provider.dart';
 import 'package:frontend/screens/home_screen.dart';
+import 'package:frontend/widgets/accessible_icon_button.dart';
+import 'package:frontend/widgets/media_overlay_action_button.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
@@ -155,6 +157,159 @@ void main() {
         expect(find.text('Finalizing...'), findsOneWidget);
 
         // Clean up widget tree & stream
+        await controller.close();
+        await tester.pumpWidget(const SizedBox.shrink());
+        weatherProvider.dispose();
+        themeProvider.dispose();
+      },
+    );
+  });
+
+  group('HomeScreen accessibility, scrim overlay buttons, and themed SnackBars',
+      () {
+    testWidgets(
+      'AppBar theme toggle and error dismiss use AccessibleIconButton with >= 48x48 targets',
+      (WidgetTester tester) async {
+        tester.view.physicalSize = const Size(1280, 900);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+
+        final controller = StreamController<List<int>>();
+        final weatherProvider = _TestWeatherProvider(
+          clientFactory: () => MockClient.streaming((request, bodyStream) async {
+            return http.StreamedResponse(
+              controller.stream,
+              200,
+              headers: {'content-type': 'text/event-stream'},
+            );
+          }),
+        );
+        final themeProvider = ThemeProvider();
+
+        await tester.pumpWidget(
+          MultiProvider(
+            providers: [
+              ChangeNotifierProvider<WeatherProvider>.value(
+                value: weatherProvider,
+              ),
+              ChangeNotifierProvider<ThemeProvider>.value(
+                value: themeProvider,
+              ),
+            ],
+            child: Consumer<ThemeProvider>(
+              builder: (context, tp, _) => MaterialApp(
+                theme: tp.lightTheme,
+                darkTheme: tp.darkTheme,
+                themeMode: tp.themeMode,
+                home: const HomeScreen(),
+              ),
+            ),
+          ),
+        );
+
+        // Theme toggle starts in dark mode -> label asks to switch to light theme.
+        expect(find.byTooltip('Switch to light theme'), findsOneWidget);
+        await tester.tap(find.byTooltip('Switch to light theme'));
+        await tester.pump();
+        expect(themeProvider.isDarkMode, isFalse);
+        expect(find.byTooltip('Switch to dark theme'), findsOneWidget);
+
+        // Emit error and verify error dismiss button is accessible and >= 48x48.
+        await weatherProvider.fetchWeather(city: 'Atlantis');
+        controller.add(utf8.encode('event: error\ndata: Failed to find city.\n\n'));
+        await tester.pump();
+        await tester.pump();
+
+        final dismissFinder = find.byTooltip('Dismiss error message');
+        expect(dismissFinder, findsOneWidget);
+        expect(find.byType(AccessibleIconButton), findsNWidgets(2));
+        final dismissSize = tester.getSize(dismissFinder);
+        expect(dismissSize.width, greaterThanOrEqualTo(48.0));
+        expect(dismissSize.height, greaterThanOrEqualTo(48.0));
+
+        await tester.tap(dismissFinder);
+        await tester.pump();
+        expect(weatherProvider.error, isNull);
+
+        await controller.close();
+        await tester.pumpWidget(const SizedBox.shrink());
+        weatherProvider.dispose();
+        themeProvider.dispose();
+      },
+    );
+
+    testWidgets(
+      'uses MediaOverlayActionButton and themed desktop-width SnackBar on download',
+      (WidgetTester tester) async {
+        tester.view.physicalSize = const Size(1280, 900);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+
+        final controller = StreamController<List<int>>();
+        final weatherProvider = _TestWeatherProvider(
+          clientFactory: () => MockClient.streaming((request, bodyStream) async {
+            return http.StreamedResponse(
+              controller.stream,
+              200,
+              headers: {'content-type': 'text/event-stream'},
+            );
+          }),
+        );
+        final themeProvider = ThemeProvider();
+
+        await tester.pumpWidget(
+          MultiProvider(
+            providers: [
+              ChangeNotifierProvider<WeatherProvider>.value(
+                value: weatherProvider,
+              ),
+              ChangeNotifierProvider<ThemeProvider>.value(
+                value: themeProvider,
+              ),
+            ],
+            child: Consumer<ThemeProvider>(
+              builder: (context, tp, _) => MaterialApp(
+                theme: tp.lightTheme,
+                darkTheme: tp.darkTheme,
+                themeMode: tp.themeMode,
+                home: const HomeScreen(),
+              ),
+            ),
+          ),
+        );
+
+        await weatherProvider.fetchWeather(city: 'San Francisco');
+        controller.add(
+          utf8.encode(
+            'event: result\ndata: ${json.encode({
+              'city': 'San Francisco',
+              'image_base64': _validPngBase64,
+              'last_updated': '2026-12-09T12:00:00Z',
+            })}\n\n',
+          ),
+        );
+        // Use gs:// to skip platform VideoPlayer initialization in VM tests.
+        controller.add(
+          utf8.encode('event: video\ndata: gs://bucket/sf.mp4\n\n'),
+        );
+        await tester.pump();
+        await tester.pump();
+
+        expect(find.byKey(const Key('btn_regenerate')), findsOneWidget);
+        expect(find.byKey(const Key('btn_download')), findsOneWidget);
+        expect(find.byType(MediaOverlayActionButton), findsNWidgets(2));
+        expect(find.byType(FloatingActionButton), findsNothing);
+
+        await tester.tap(find.byKey(const Key('btn_download')));
+        await tester.pump();
+
+        final snackBar = tester.widget<SnackBar>(find.byType(SnackBar));
+        expect(snackBar.backgroundColor, isNull); // Uses theme snackBarTheme
+        expect(snackBar.width, 400.0);
+        expect(find.text('Downloading San_Francisco_2026-12-09.mp4...'), findsOneWidget);
+
         await controller.close();
         await tester.pumpWidget(const SizedBox.shrink());
         weatherProvider.dispose();
