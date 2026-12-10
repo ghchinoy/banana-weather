@@ -5,9 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"log"
-	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -273,9 +271,6 @@ func TestHandleGetWeather_PreventsLogInjection(t *testing.T) {
 	)
 	h := &Handler{Weather: svc}
 
-	srv := httptest.NewServer(http.HandlerFunc(h.HandleGetWeather))
-	defer srv.Close()
-
 	origOut := log.Writer()
 	t.Cleanup(func() { log.SetOutput(origOut) })
 
@@ -304,12 +299,9 @@ func TestHandleGetWeather_PreventsLogInjection(t *testing.T) {
 			var logBuf bytes.Buffer
 			log.SetOutput(&logBuf)
 
-			resp, err := srv.Client().Get(srv.URL + tc.query)
-			if err != nil {
-				t.Fatalf("GET %s failed: %v", tc.query, err)
-			}
-			_, _ = io.ReadAll(resp.Body)
-			resp.Body.Close()
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequest("GET", tc.query, nil)
+			h.HandleGetWeather(rec, req)
 
 			logs := logBuf.String()
 			for _, line := range strings.Split(logs, "\n") {
@@ -333,9 +325,6 @@ func TestHandleGetWeather_RejectsOversizedCoordinatesBeforeLogging(t *testing.T)
 	)
 	h := &Handler{Weather: svc}
 
-	srv := httptest.NewServer(http.HandlerFunc(h.HandleGetWeather))
-	defer srv.Close()
-
 	origOut := log.Writer()
 	t.Cleanup(func() { log.SetOutput(origOut) })
 
@@ -350,18 +339,15 @@ func TestHandleGetWeather_RejectsOversizedCoordinatesBeforeLogging(t *testing.T)
 		var logBuf bytes.Buffer
 		log.SetOutput(&logBuf)
 
-		resp, err := srv.Client().Get(srv.URL + query)
-		if err != nil {
-			t.Fatalf("GET failed: %v", err)
-		}
-		body, _ := io.ReadAll(resp.Body)
-		resp.Body.Close()
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest("GET", query, nil)
+		h.HandleGetWeather(rec, req)
 
 		if strings.Contains(logBuf.String(), oversized) {
 			t.Fatalf("oversized coordinate string was written to logs")
 		}
 
-		events := parseSSE(t, string(body))
+		events := parseSSE(t, rec.Body.String())
 		errEv, ok := firstEvent(events, "error")
 		if !ok || errEv.data != "Invalid coordinates provided." {
 			t.Errorf("error event = (%v, %q), want (true, %q)", ok, errEv.data, "Invalid coordinates provided.")
