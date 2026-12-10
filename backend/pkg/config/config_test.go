@@ -4,6 +4,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestLoad(t *testing.T) {
@@ -37,6 +38,62 @@ func TestLoad(t *testing.T) {
 	}
 	if cfg.VeoVideoModel != DefaultVideoModel {
 		t.Errorf("Load(VEO_MODEL=%q).VeoVideoModel = %q, want %q", "", cfg.VeoVideoModel, DefaultVideoModel)
+	}
+	if cfg.WeatherRatePerMin != DefaultWeatherRatePerMin {
+		t.Errorf("Load(defaults).WeatherRatePerMin = %v, want %v", cfg.WeatherRatePerMin, DefaultWeatherRatePerMin)
+	}
+	if cfg.WeatherRateBurst != DefaultWeatherRateBurst {
+		t.Errorf("Load(defaults).WeatherRateBurst = %d, want %d", cfg.WeatherRateBurst, DefaultWeatherRateBurst)
+	}
+	if cfg.PresetsRatePerMin != DefaultPresetsRatePerMin {
+		t.Errorf("Load(defaults).PresetsRatePerMin = %v, want %v", cfg.PresetsRatePerMin, DefaultPresetsRatePerMin)
+	}
+	if cfg.PresetsRateBurst != DefaultPresetsRateBurst {
+		t.Errorf("Load(defaults).PresetsRateBurst = %d, want %d", cfg.PresetsRateBurst, DefaultPresetsRateBurst)
+	}
+	if cfg.MaxConcurrentWeather != DefaultMaxConcurrentWeather {
+		t.Errorf("Load(defaults).MaxConcurrentWeather = %d, want %d", cfg.MaxConcurrentWeather, DefaultMaxConcurrentWeather)
+	}
+	if cfg.WeatherHandlerTimeout != DefaultWeatherHandlerTimeout {
+		t.Errorf("Load(defaults).WeatherHandlerTimeout = %v, want %v", cfg.WeatherHandlerTimeout, DefaultWeatherHandlerTimeout)
+	}
+}
+
+func TestLoadProtectionOverrides(t *testing.T) {
+	os.Clearenv()
+	t.Cleanup(os.Clearenv)
+
+	os.Setenv("GOOGLE_CLOUD_PROJECT", "test-project")
+	os.Setenv("GENMEDIA_BUCKET", "test-bucket")
+	os.Setenv("GOOGLE_MAPS_API_KEY", "test-key")
+	os.Setenv("WEATHER_RATE_LIMIT_PER_MIN", "12")
+	os.Setenv("WEATHER_RATE_LIMIT_BURST", "8")
+	os.Setenv("PRESETS_RATE_LIMIT_PER_MIN", "120")
+	os.Setenv("PRESETS_RATE_LIMIT_BURST", "30")
+	os.Setenv("MAX_CONCURRENT_WEATHER", "15")
+	os.Setenv("WEATHER_HANDLER_TIMEOUT", "90s")
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load(overrides) error = %v, want nil", err)
+	}
+	if cfg.WeatherRatePerMin != 12 {
+		t.Errorf("Load(WEATHER_RATE_LIMIT_PER_MIN=12).WeatherRatePerMin = %v, want 12", cfg.WeatherRatePerMin)
+	}
+	if cfg.WeatherRateBurst != 8 {
+		t.Errorf("Load(WEATHER_RATE_LIMIT_BURST=8).WeatherRateBurst = %d, want 8", cfg.WeatherRateBurst)
+	}
+	if cfg.PresetsRatePerMin != 120 {
+		t.Errorf("Load(PRESETS_RATE_LIMIT_PER_MIN=120).PresetsRatePerMin = %v, want 120", cfg.PresetsRatePerMin)
+	}
+	if cfg.PresetsRateBurst != 30 {
+		t.Errorf("Load(PRESETS_RATE_LIMIT_BURST=30).PresetsRateBurst = %d, want 30", cfg.PresetsRateBurst)
+	}
+	if cfg.MaxConcurrentWeather != 15 {
+		t.Errorf("Load(MAX_CONCURRENT_WEATHER=15).MaxConcurrentWeather = %d, want 15", cfg.MaxConcurrentWeather)
+	}
+	if cfg.WeatherHandlerTimeout != 90*time.Second {
+		t.Errorf("Load(WEATHER_HANDLER_TIMEOUT=90s).WeatherHandlerTimeout = %v, want 90s", cfg.WeatherHandlerTimeout)
 	}
 }
 

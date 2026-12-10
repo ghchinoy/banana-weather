@@ -20,18 +20,6 @@ class HomeScreen extends StatefulWidget {
 class _HomeScreenState extends State<HomeScreen> {
   VideoPlayerController? _videoController;
   String? _currentVideoUrl;
-  
-  // Status Cycling
-  Timer? _statusTimer;
-  String _currentPhrase = "this may take a minute...";
-  final List<String> _loadingPhrases = [
-    "this may take a minute...",
-    "peeling back the layers of reality...",
-    "summoning the banana spirits...",
-    "rendering atmospheric vibes...",
-    "teaching pixels to dance...",
-    "consulting the cloud oracles...",
-  ];
 
   @override
   void initState() {
@@ -41,26 +29,9 @@ class _HomeScreenState extends State<HomeScreen> {
     });
   }
 
-  void _startCycling() {
-    if (_statusTimer != null && _statusTimer!.isActive) return;
-    _statusTimer = Timer.periodic(const Duration(seconds: 4), (timer) {
-      if (mounted) {
-        setState(() {
-          _currentPhrase = _loadingPhrases[(timer.tick) % _loadingPhrases.length];
-        });
-      }
-    });
-  }
-
-  void _stopCycling() {
-    _statusTimer?.cancel();
-    _statusTimer = null;
-  }
-
   @override
   void dispose() {
     _disposeVideo();
-    _stopCycling();
     super.dispose();
   }
 
@@ -108,15 +79,6 @@ class _HomeScreenState extends State<HomeScreen> {
     final weatherProvider = Provider.of<WeatherProvider>(context);
     final themeProvider = Provider.of<ThemeProvider>(context);
     final colorScheme = Theme.of(context).colorScheme;
-
-    // Toggle status phrase cycling during video animation
-    final isAnimating = weatherProvider.statusMessage != null &&
-        weatherProvider.statusMessage!.contains("Animating");
-    if (isAnimating) {
-      _startCycling();
-    } else {
-      _stopCycling();
-    }
 
     // Check for video update
     if (weatherProvider.videoUrl == null && _videoController != null) {
@@ -215,39 +177,8 @@ class _HomeScreenState extends State<HomeScreen> {
                     bottom: 30,
                     left: 0,
                     right: 0,
-                    child: Center(
-                      child: Container(
-                        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-                        decoration: BoxDecoration(
-                          color: Colors.black.withValues(alpha: 0.6),
-                          borderRadius: BorderRadius.circular(20),
-                          border: Border.all(color: Colors.white10),
-                        ),
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            const SizedBox(
-                              width: 16, 
-                              height: 16, 
-                              child: CircularProgressIndicator(
-                                color: Colors.yellowAccent, 
-                                strokeWidth: 2,
-                              ),
-                            ),
-                            const SizedBox(width: 10),
-                            Text(
-                              (weatherProvider.statusMessage != null && weatherProvider.statusMessage!.contains("Animating"))
-                                  ? "Animating (Veo 3.1)... $_currentPhrase"
-                                  : (weatherProvider.statusMessage ?? "Loading..."),
-                              style: GoogleFonts.lato(
-                                color: Colors.white,
-                                fontSize: 12,
-                                fontWeight: FontWeight.w500,
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
+                    child: _StatusPill(
+                      statusMessage: weatherProvider.statusMessage,
                     ),
                   ),
 
@@ -347,6 +278,112 @@ class _HomeScreenState extends State<HomeScreen> {
               ],
             ),
           ),
+        ),
+      ),
+    );
+  }
+}
+
+class _StatusPill extends StatefulWidget {
+  final String? statusMessage;
+
+  const _StatusPill({required this.statusMessage});
+
+  @override
+  State<_StatusPill> createState() => _StatusPillState();
+}
+
+class _StatusPillState extends State<_StatusPill> {
+  static const List<String> _loadingPhrases = [
+    "this may take a minute...",
+    "peeling back the layers of reality...",
+    "summoning the banana spirits...",
+    "rendering atmospheric vibes...",
+    "teaching pixels to dance...",
+    "consulting the cloud oracles...",
+  ];
+
+  Timer? _statusTimer;
+  String _currentPhrase = _loadingPhrases[0];
+
+  bool get _isAnimating =>
+      widget.statusMessage != null &&
+      widget.statusMessage!.contains("Animating");
+
+  @override
+  void initState() {
+    super.initState();
+    if (_isAnimating) {
+      _startCycling();
+    }
+  }
+
+  @override
+  void didUpdateWidget(covariant _StatusPill oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (_isAnimating) {
+      _startCycling();
+    } else {
+      _stopCycling();
+    }
+  }
+
+  void _startCycling() {
+    if (_statusTimer != null && _statusTimer!.isActive) return;
+    _statusTimer = Timer.periodic(const Duration(seconds: 4), (timer) {
+      if (mounted) {
+        setState(() {
+          _currentPhrase = _loadingPhrases[timer.tick % _loadingPhrases.length];
+        });
+      }
+    });
+  }
+
+  void _stopCycling() {
+    _statusTimer?.cancel();
+    _statusTimer = null;
+    _currentPhrase = _loadingPhrases[0];
+  }
+
+  @override
+  void dispose() {
+    _stopCycling();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Center(
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+        decoration: BoxDecoration(
+          color: Colors.black.withValues(alpha: 0.6),
+          borderRadius: BorderRadius.circular(20),
+          border: Border.all(color: Colors.white10),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const SizedBox(
+              width: 16,
+              height: 16,
+              child: CircularProgressIndicator(
+                color: Colors.yellowAccent,
+                strokeWidth: 2,
+              ),
+            ),
+            const SizedBox(width: 10),
+            Text(
+              _isAnimating
+                  ? "Animating (Veo 3.1)... $_currentPhrase"
+                  : (widget.statusMessage ?? "Loading..."),
+              style: GoogleFonts.lato(
+                color: Colors.white,
+                fontSize: 12,
+                fontWeight: FontWeight.w500,
+              ),
+            ),
+          ],
         ),
       ),
     );

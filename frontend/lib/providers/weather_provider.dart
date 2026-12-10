@@ -6,10 +6,15 @@ import 'package:geolocator/geolocator.dart';
 import '../models/preset.dart';
 
 class WeatherProvider with ChangeNotifier {
-  WeatherProvider({http.Client Function()? clientFactory})
-      : _clientFactory = clientFactory ?? http.Client.new;
-
   final http.Client Function() _clientFactory;
+  final Uint8List Function(String) _base64Decoder;
+
+  WeatherProvider({
+    http.Client Function()? clientFactory,
+    Uint8List Function(String)? base64Decoder,
+  })  : _clientFactory = clientFactory ?? http.Client.new,
+        _base64Decoder = base64Decoder ?? base64Decode;
+
   String? _city;
   String? _imageBase64;
   Uint8List? _imageBytes;
@@ -211,10 +216,17 @@ class WeatherProvider with ChangeNotifier {
       case 'result':
         try {
           final jsonData = json.decode(data);
+          final rawImageBase64 = jsonData['image_base64'];
+          final Uint8List? decodedBytes =
+              (rawImageBase64 is String && rawImageBase64.isNotEmpty)
+                  ? _base64Decoder(rawImageBase64)
+                  : null;
           _city = jsonData['city'];
-          _imageBase64 = jsonData['image_base64']; // Null if missing
-          _imageBytes = _imageBase64 != null ? base64Decode(_imageBase64!) : null;
-          _imageUrl = jsonData['image_url'];       // Null if missing
+          _imageBase64 = (rawImageBase64 is String && rawImageBase64.isNotEmpty)
+              ? rawImageBase64
+              : null;
+          _imageBytes = decodedBytes;
+          _imageUrl = jsonData['image_url']; // Null if missing
           
           if (jsonData['last_updated'] != null) {
             _lastUpdated = DateTime.parse(jsonData['last_updated']);
@@ -226,6 +238,8 @@ class WeatherProvider with ChangeNotifier {
           _statusMessage = null;
           notifyListeners();
         } catch (e) {
+          _imageBase64 = null;
+          _imageBytes = null;
           _error = "Failed to parse result";
           _isLoading = false;
           notifyListeners();
