@@ -3,9 +3,13 @@ package weather
 import (
 	"bytes"
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -210,5 +214,553 @@ func TestValidateLocationID(t *testing.T) {
 		if err := ValidateLocationID(bad); err == nil {
 			t.Errorf("ValidateLocationID(%q) = nil, want error", bad)
 		}
+	}
+}
+
+// -- Thread-safe mocks for flight broadcaster tests --
+
+type concurrentGenAI struct {
+	mu          sync.Mutex
+	imageBase64 string
+	videoURI    string
+	imageErr    error
+	videoErr    error
+
+	imageDelay time.Duration
+	videoDelay time.Duration
+
+	onImageStart func()
+	imageGate    chan struct{}
+	onVideoStart func()
+	videoGate    chan struct{}
+
+	imageCalls atomic.Int32
+	videoCalls atomic.Int32
+}
+
+func (g *concurrentGenAI) GenerateImage(ctx context.Context, city, extra string, mode int) (string, error) {
+	g.imageCalls.Add(1)
+	if g.onImageStart != nil {
+		g.onImageStart()
+	}
+	if g.imageGate != nil {
+		select {
+		case <-g.imageGate:
+		case <-ctx.Done():
+			return "", ctx.Err()
+		}
+	}
+	if g.imageDelay > 0 {
+		select {
+		case <-time.After(g.imageDelay):
+		case <-ctx.Done():
+			return "", ctx.Err()
+		}
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.imageBase64, g.imageErr
+}
+
+func (g *concurrentGenAI) GenerateVideo(ctx context.Context, inputURI, prompt string) (string, error) {
+	g.videoCalls.Add(1)
+	if g.onVideoStart != nil {
+		g.onVideoStart()
+	}
+	if g.videoGate != nil {
+		select {
+		case <-g.videoGate:
+		case <-ctx.Done():
+			return "", ctx.Err()
+		}
+	}
+	if g.videoDelay > 0 {
+		select {
+		case <-time.After(g.videoDelay):
+		case <-ctx.Done():
+			return "", ctx.Err()
+		}
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.videoURI, g.videoErr
+}
+
+type concurrentStorage struct {
+	gsURI       string
+	publicURL   string
+	err         error
+	uploadCalls atomic.Int32
+}
+
+func (s *concurrentStorage) UploadImage(ctx context.Context, data, name string) (string, string, error) {
+	s.uploadCalls.Add(1)
+	return s.gsURI, s.publicURL, s.err
+}
+
+type concurrentDB struct {
+	mu           sync.Mutex
+	store        map[string]database.Location
+	persistWrite bool
+	upsertCalls  atomic.Int32
+	lastUpsert   database.Location
+}
+
+func (d *concurrentDB) GetLocation(ctx context.Context, id string) (*database.Location, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.store != nil {
+		if loc, ok := d.store[id]; ok {
+			copyLoc := loc
+			return &copyLoc, nil
+		}
+	}
+	return nil, fmt.Errorf("not found")
+}
+
+func (d *concurrentDB) UpsertLocation(ctx context.Context, loc database.Location) error {
+	d.upsertCalls.Add(1)
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.lastUpsert = loc
+	if d.persistWrite {
+		if d.store == nil {
+			d.store = make(map[string]database.Location)
+		}
+		d.store[loc.ID] = loc
+	}
+	return nil
+}
+
+type recordedEvent struct {
+	event string
+	data  string
+}
+
+func findEventData(events []recordedEvent, name string) (string, bool) {
+	for _, ev := range events {
+		if ev.event == name {
+			return ev.data, true
+		}
+	}
+	return "", false
+}
+
+func TestGetWeatherFlow_ConcurrentCacheMiss_CoalescesIntoSingleFlight(t *testing.T) {
+	const callers = 5
+
+	maps := &MockMapService{ResolvedCity: "London, UK"}
+	genai := &concurrentGenAI{
+		imageBase64: "shared-base64-image",
+		videoURI:    "gs://bucket/london_video.mp4",
+		imageDelay:  80 * time.Millisecond,
+	}
+	storage := &concurrentStorage{
+		gsURI:     "gs://bucket/london_image.png",
+		publicURL: "https://storage.googleapis.com/bucket/london_image.png",
+	}
+	db := &concurrentDB{}
+	svc := NewService(maps, genai, storage, db)
+
+	results := make([][]recordedEvent, callers)
+	errs := make([]error, callers)
+
+	startGate := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(callers)
+
+	for i := range callers {
+		go func(idx int) {
+			defer wg.Done()
+			<-startGate
+			var evs []recordedEvent
+			errs[idx] = svc.GetWeatherFlow(t.Context(), "London", "", "", func(event, data string) {
+				evs = append(evs, recordedEvent{event: event, data: data})
+			})
+			results[idx] = evs
+		}(i)
+	}
+
+	close(startGate)
+	wg.Wait()
+
+	if got := genai.imageCalls.Load(); got != 1 {
+		t.Errorf("GenerateImage calls = %d, want 1", got)
+	}
+	if got := genai.videoCalls.Load(); got != 1 {
+		t.Errorf("GenerateVideo calls = %d, want 1", got)
+	}
+	if got := storage.uploadCalls.Load(); got != 1 {
+		t.Errorf("UploadImage calls = %d, want 1", got)
+	}
+	if got := db.upsertCalls.Load(); got != 2 {
+		t.Errorf("UpsertLocation calls = %d, want 2", got)
+	}
+
+	wantVideo := "https://storage.googleapis.com/bucket/london_video.mp4"
+	var sharedResult string
+	for i := range callers {
+		if errs[i] != nil {
+			t.Errorf("caller %d returned error: %v", i, errs[i])
+		}
+		resData, ok := findEventData(results[i], "result")
+		if !ok {
+			t.Fatalf("caller %d missing result event; got %v", i, results[i])
+		}
+		var resp WeatherResponse
+		if err := json.Unmarshal([]byte(resData), &resp); err != nil {
+			t.Fatalf("caller %d invalid result JSON: %v", i, err)
+		}
+		if resp.City != "London, UK" || resp.ImageBase64 != "shared-base64-image" {
+			t.Errorf("caller %d unexpected result payload: %+v", i, resp)
+		}
+		if i == 0 {
+			sharedResult = resData
+		} else if resData != sharedResult {
+			t.Errorf("caller %d result payload differs from caller 0", i)
+		}
+
+		videoData, ok := findEventData(results[i], "video")
+		if !ok {
+			t.Fatalf("caller %d missing video event; got %v", i, results[i])
+		}
+		if videoData != wantVideo {
+			t.Errorf("caller %d video = %q, want %q", i, videoData, wantVideo)
+		}
+	}
+
+	svc.mu.Lock()
+	remaining := len(svc.flights)
+	svc.mu.Unlock()
+	if remaining != 0 {
+		t.Errorf("remaining active flights = %d, want 0", remaining)
+	}
+}
+
+func TestGetWeatherFlow_FirstCallerCancelDoesNotInterruptFollower(t *testing.T) {
+	imageStarted := make(chan struct{})
+	imageGate := make(chan struct{})
+	var startOnce sync.Once
+
+	maps := &MockMapService{ResolvedCity: "San Francisco, CA, USA"}
+	genai := &concurrentGenAI{
+		imageBase64: "sf-image",
+		videoURI:    "gs://bucket/sf_video.mp4",
+		onImageStart: func() {
+			startOnce.Do(func() { close(imageStarted) })
+		},
+		imageGate: imageGate,
+	}
+	storage := &concurrentStorage{
+		gsURI:     "gs://bucket/sf_image.png",
+		publicURL: "https://storage.googleapis.com/bucket/sf_image.png",
+	}
+	db := &concurrentDB{persistWrite: true}
+	svc := NewService(maps, genai, storage, db)
+
+	ctx1, cancel1 := context.WithCancel(t.Context())
+	defer cancel1()
+
+	errCh1 := make(chan error, 1)
+	go func() {
+		errCh1 <- svc.GetWeatherFlow(ctx1, "", "", "", func(event, data string) {})
+	}()
+
+	// Wait until leader has started the shared flight.
+	<-imageStarted
+
+	// Follower joins the active flight.
+	followerDone := make(chan error, 1)
+	var followerEvents []recordedEvent
+	var followerMu sync.Mutex
+	followerSubscribed := make(chan struct{})
+	var subOnce sync.Once
+
+	go func() {
+		err := svc.GetWeatherFlow(t.Context(), "", "", "", func(event, data string) {
+			followerMu.Lock()
+			followerEvents = append(followerEvents, recordedEvent{event: event, data: data})
+			followerMu.Unlock()
+			if event == "status" && data == "Getting a banana image of the weather for San Francisco, CA, USA..." {
+				subOnce.Do(func() { close(followerSubscribed) })
+			}
+		})
+		followerDone <- err
+	}()
+
+	// Wait until follower has subscribed and received the replayed status event.
+	<-followerSubscribed
+
+	// Cancel the first caller mid-generation.
+	cancel1()
+	if err := <-errCh1; !errors.Is(err, context.Canceled) {
+		t.Fatalf("first caller error = %v, want context.Canceled", err)
+	}
+
+	// Unblock generation and verify follower and Firestore persistence succeed.
+	close(imageGate)
+	if err := <-followerDone; err != nil {
+		t.Fatalf("second caller error = %v, want nil", err)
+	}
+
+	followerMu.Lock()
+	evs := append([]recordedEvent(nil), followerEvents...)
+	followerMu.Unlock()
+
+	if _, ok := findEventData(evs, "result"); !ok {
+		t.Errorf("second caller missing result event; got %v", evs)
+	}
+	if videoURL, ok := findEventData(evs, "video"); !ok || videoURL != "https://storage.googleapis.com/bucket/sf_video.mp4" {
+		t.Errorf("second caller video = (%q, %v), want https://storage.googleapis.com/bucket/sf_video.mp4", videoURL, ok)
+	}
+
+	if got := genai.imageCalls.Load(); got != 1 {
+		t.Errorf("GenerateImage calls = %d, want 1", got)
+	}
+	if got := genai.videoCalls.Load(); got != 1 {
+		t.Errorf("GenerateVideo calls = %d, want 1", got)
+	}
+	if got := db.upsertCalls.Load(); got != 2 {
+		t.Errorf("UpsertLocation calls = %d, want 2", got)
+	}
+	db.mu.Lock()
+	persisted := db.lastUpsert
+	db.mu.Unlock()
+	if persisted.ImageURL != "https://storage.googleapis.com/bucket/sf_image.png" ||
+		persisted.VideoURL != "https://storage.googleapis.com/bucket/sf_video.mp4" {
+		t.Errorf("final persisted location = %+v, want both ImageURL and VideoURL", persisted)
+	}
+}
+
+func TestGetWeatherFlow_LateFollowerReplaysResultAndReceivesVideo(t *testing.T) {
+	videoStarted := make(chan struct{})
+	videoGate := make(chan struct{})
+	var videoStartOnce sync.Once
+
+	maps := &MockMapService{ResolvedCity: "Tokyo, Japan"}
+	genai := &concurrentGenAI{
+		imageBase64: "tokyo-image",
+		videoURI:    "gs://bucket/tokyo_video.mp4",
+		onVideoStart: func() {
+			videoStartOnce.Do(func() { close(videoStarted) })
+		},
+		videoGate: videoGate,
+	}
+	storage := &concurrentStorage{
+		gsURI:     "gs://bucket/tokyo_image.png",
+		publicURL: "https://storage.googleapis.com/bucket/tokyo_image.png",
+	}
+	// Persist partial write in DB so we verify the late follower still joins the
+	// active flight instead of short-circuiting on a partial cache hit without video.
+	db := &concurrentDB{persistWrite: true}
+	svc := NewService(maps, genai, storage, db)
+
+	leaderDone := make(chan error, 1)
+	go func() {
+		leaderDone <- svc.GetWeatherFlow(t.Context(), "Tokyo", "", "", func(event, data string) {})
+	}()
+
+	// Wait until Gemini + upload + partial upsert finished and Veo is running.
+	<-videoStarted
+
+	lateResultSeen := make(chan struct{})
+	var lateResultOnce sync.Once
+	var lateEvents []recordedEvent
+	var lateMu sync.Mutex
+	lateDone := make(chan error, 1)
+
+	go func() {
+		lateDone <- svc.GetWeatherFlow(t.Context(), "Tokyo", "", "", func(event, data string) {
+			lateMu.Lock()
+			lateEvents = append(lateEvents, recordedEvent{event: event, data: data})
+			lateMu.Unlock()
+			if event == "result" {
+				lateResultOnce.Do(func() { close(lateResultSeen) })
+			}
+		})
+	}()
+
+	// Late follower should immediately receive replayed result while Veo is still blocked.
+	select {
+	case <-lateResultSeen:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for late follower to receive replayed result event")
+	}
+
+	// Now allow Veo to complete.
+	close(videoGate)
+
+	if err := <-leaderDone; err != nil {
+		t.Fatalf("leader error = %v, want nil", err)
+	}
+	if err := <-lateDone; err != nil {
+		t.Fatalf("late follower error = %v, want nil", err)
+	}
+
+	lateMu.Lock()
+	evs := append([]recordedEvent(nil), lateEvents...)
+	lateMu.Unlock()
+
+	if videoURL, ok := findEventData(evs, "video"); !ok || videoURL != "https://storage.googleapis.com/bucket/tokyo_video.mp4" {
+		t.Errorf("late follower video = (%q, %v), want https://storage.googleapis.com/bucket/tokyo_video.mp4", videoURL, ok)
+	}
+	if got := genai.imageCalls.Load(); got != 1 {
+		t.Errorf("GenerateImage calls = %d, want 1", got)
+	}
+	if got := genai.videoCalls.Load(); got != 1 {
+		t.Errorf("GenerateVideo calls = %d, want 1", got)
+	}
+}
+
+func TestGetWeatherFlow_FailedGenerateImageBroadcastsErrorAndClearsFlight(t *testing.T) {
+	const callers = 3
+	imgErr := errors.New("vertex quota exceeded")
+
+	maps := &MockMapService{ResolvedCity: "Berlin, Germany"}
+	genai := &concurrentGenAI{
+		imageErr:   imgErr,
+		imageDelay: 60 * time.Millisecond,
+	}
+	storage := &concurrentStorage{
+		gsURI:     "gs://bucket/berlin_image.png",
+		publicURL: "https://storage.googleapis.com/bucket/berlin_image.png",
+	}
+	db := &concurrentDB{}
+	svc := NewService(maps, genai, storage, db)
+
+	results := make([][]recordedEvent, callers)
+	errs := make([]error, callers)
+
+	startGate := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(callers)
+	for i := range callers {
+		go func(idx int) {
+			defer wg.Done()
+			<-startGate
+			var evs []recordedEvent
+			errs[idx] = svc.GetWeatherFlow(t.Context(), "Berlin", "", "", func(event, data string) {
+				evs = append(evs, recordedEvent{event: event, data: data})
+			})
+			results[idx] = evs
+		}(i)
+	}
+
+	close(startGate)
+	wg.Wait()
+
+	if got := genai.imageCalls.Load(); got != 1 {
+		t.Errorf("initial failed GenerateImage calls = %d, want 1", got)
+	}
+	for i := range callers {
+		if !errors.Is(errs[i], imgErr) {
+			t.Errorf("caller %d error = %v, want %v", i, errs[i], imgErr)
+		}
+		errMsg, ok := findEventData(results[i], "error")
+		if !ok || errMsg != "Failed to generate image for location." {
+			t.Errorf("caller %d error event = (%q, %v), want %q", i, errMsg, ok, "Failed to generate image for location.")
+		}
+	}
+
+	// Verify flight entry was cleared and a subsequent retry starts a fresh flight and succeeds.
+	svc.mu.Lock()
+	remaining := len(svc.flights)
+	svc.mu.Unlock()
+	if remaining != 0 {
+		t.Fatalf("remaining active flights after error = %d, want 0", remaining)
+	}
+
+	genai.mu.Lock()
+	genai.imageErr = nil
+	genai.imageBase64 = "berlin-retry-image"
+	genai.videoURI = "gs://bucket/berlin_video.mp4"
+	genai.imageDelay = 0
+	genai.mu.Unlock()
+
+	var retryEvents []recordedEvent
+	if err := svc.GetWeatherFlow(t.Context(), "Berlin", "", "", func(event, data string) {
+		retryEvents = append(retryEvents, recordedEvent{event: event, data: data})
+	}); err != nil {
+		t.Fatalf("retry GetWeatherFlow error = %v, want nil", err)
+	}
+	if got := genai.imageCalls.Load(); got != 2 {
+		t.Errorf("total GenerateImage calls after retry = %d, want 2", got)
+	}
+	if _, ok := findEventData(retryEvents, "result"); !ok {
+		t.Errorf("retry missing result event; got %v", retryEvents)
+	}
+	if _, ok := findEventData(retryEvents, "video"); !ok {
+		t.Errorf("retry missing video event; got %v", retryEvents)
+	}
+}
+
+func TestGetWeatherFlow_SlowSubscriberDoesNotStallOthers(t *testing.T) {
+	imageStarted := make(chan struct{})
+	imageGate := make(chan struct{})
+	var startOnce sync.Once
+
+	maps := &MockMapService{ResolvedCity: "Madrid, Spain"}
+	genai := &concurrentGenAI{
+		imageBase64: "madrid-image",
+		videoURI:    "gs://bucket/madrid_video.mp4",
+		onImageStart: func() {
+			startOnce.Do(func() { close(imageStarted) })
+		},
+		imageGate: imageGate,
+	}
+	storage := &concurrentStorage{
+		gsURI:     "gs://bucket/madrid_image.png",
+		publicURL: "https://storage.googleapis.com/bucket/madrid_image.png",
+	}
+	db := &concurrentDB{}
+	svc := NewService(maps, genai, storage, db)
+
+	slowBlock := make(chan struct{})
+	slowDone := make(chan error, 1)
+	go func() {
+		slowDone <- svc.GetWeatherFlow(t.Context(), "Madrid", "", "", func(event, data string) {
+			if event == "result" {
+				<-slowBlock
+			}
+		})
+	}()
+
+	<-imageStarted
+
+	fastDone := make(chan error, 1)
+	var fastEvents []recordedEvent
+	var fastMu sync.Mutex
+	go func() {
+		fastDone <- svc.GetWeatherFlow(t.Context(), "Madrid", "", "", func(event, data string) {
+			fastMu.Lock()
+			fastEvents = append(fastEvents, recordedEvent{event: event, data: data})
+			fastMu.Unlock()
+		})
+	}()
+
+	// Give fast follower a moment to subscribe, then unblock generation.
+	time.Sleep(20 * time.Millisecond)
+	close(imageGate)
+
+	select {
+	case err := <-fastDone:
+		if err != nil {
+			t.Fatalf("fast follower error = %v, want nil", err)
+		}
+	case <-time.After(2 * time.Second):
+		close(slowBlock)
+		t.Fatal("fast follower stalled behind slow subscriber")
+	}
+
+	close(slowBlock)
+	if err := <-slowDone; err != nil {
+		t.Fatalf("slow subscriber error = %v, want nil", err)
+	}
+
+	fastMu.Lock()
+	evs := append([]recordedEvent(nil), fastEvents...)
+	fastMu.Unlock()
+	if _, ok := findEventData(evs, "video"); !ok {
+		t.Errorf("fast follower missing video event; got %v", evs)
 	}
 }
