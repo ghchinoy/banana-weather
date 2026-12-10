@@ -14,35 +14,60 @@ class ThemeProvider with ChangeNotifier {
   }
 
   ThemeData get lightTheme {
+    final colorScheme = ColorScheme.fromSeed(
+      seedColor: Colors.yellow,
+      brightness: Brightness.light,
+    );
+    final textTheme = GoogleFonts.notoSansTextTheme(ThemeData.light().textTheme);
     return ThemeData(
       useMaterial3: true,
-      colorScheme: ColorScheme.fromSeed(
-        seedColor: Colors.yellow,
-        brightness: Brightness.light,
-      ),
+      colorScheme: colorScheme,
       scaffoldBackgroundColor: Colors.grey[100],
-      textTheme: GoogleFonts.notoSansTextTheme(ThemeData.light().textTheme),
+      textTheme: textTheme,
       appBarTheme: const AppBarTheme(
         backgroundColor: Colors.transparent,
         elevation: 0,
         iconTheme: IconThemeData(color: Colors.black),
       ),
+      snackBarTheme: _buildSnackBarTheme(colorScheme, textTheme),
     );
   }
 
   ThemeData get darkTheme {
+    final colorScheme = ColorScheme.fromSeed(
+      seedColor: Colors.yellow,
+      brightness: Brightness.dark,
+    );
+    final textTheme = GoogleFonts.notoSansTextTheme(ThemeData.dark().textTheme);
     return ThemeData(
       useMaterial3: true,
-      colorScheme: ColorScheme.fromSeed(
-        seedColor: Colors.yellow,
-        brightness: Brightness.dark,
-      ),
+      colorScheme: colorScheme,
       scaffoldBackgroundColor: Colors.black,
-      textTheme: GoogleFonts.notoSansTextTheme(ThemeData.dark().textTheme),
+      textTheme: textTheme,
       appBarTheme: const AppBarTheme(
         backgroundColor: Colors.transparent,
         elevation: 0,
         iconTheme: IconThemeData(color: Colors.white),
+      ),
+      snackBarTheme: _buildSnackBarTheme(colorScheme, textTheme),
+    );
+  }
+
+  SnackBarThemeData _buildSnackBarTheme(
+    ColorScheme colorScheme,
+    TextTheme textTheme,
+  ) {
+    final contentStyle =
+        (textTheme.bodyMedium ?? const TextStyle()).copyWith(
+      color: colorScheme.onInverseSurface,
+    );
+    return SnackBarThemeData(
+      backgroundColor: colorScheme.inverseSurface,
+      contentTextStyle: contentStyle,
+      actionTextColor: colorScheme.inversePrimary,
+      behavior: SnackBarBehavior.floating,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(12),
       ),
     );
   }

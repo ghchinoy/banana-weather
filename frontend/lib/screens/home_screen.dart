@@ -5,6 +5,8 @@ import 'package:google_fonts/google_fonts.dart';
 import 'package:video_player/video_player.dart';
 import '../providers/weather_provider.dart';
 import '../providers/theme_provider.dart';
+import '../widgets/accessible_icon_button.dart';
+import '../widgets/media_overlay_action_button.dart';
 import '../widgets/preset_drawer.dart';
 import '../utils/download_helper.dart';
 
@@ -101,7 +103,10 @@ class _HomeScreenState extends State<HomeScreen> {
         ),
         bottom: null,
         actions: [
-          IconButton(
+          AccessibleIconButton(
+            label: themeProvider.isDarkMode
+                ? 'Switch to light theme'
+                : 'Switch to dark theme',
             icon: Icon(
               themeProvider.isDarkMode ? Icons.light_mode : Icons.dark_mode,
             ),
@@ -169,7 +174,7 @@ class _HomeScreenState extends State<HomeScreen> {
                 // Unified Status Pill
                 if (weatherProvider.isLoading || weatherProvider.statusMessage != null)
                   Positioned(
-                    bottom: 30,
+                    bottom: 88,
                     left: 0,
                     right: 0,
                     child: _StatusPill(
@@ -182,15 +187,13 @@ class _HomeScreenState extends State<HomeScreen> {
                   Positioned(
                     bottom: 30,
                     right: 20,
-                    child: FloatingActionButton.small(
-                      heroTag: "btn_regenerate",
+                    child: MediaOverlayActionButton(
+                      key: const Key('btn_regenerate'),
+                      icon: Icons.refresh,
+                      tooltip: 'Regenerate weather art',
                       onPressed: () {
                         weatherProvider.fetchWeather(city: weatherProvider.city!);
                       },
-                      backgroundColor: Colors.white.withValues(alpha: 0.2),
-                      foregroundColor: Colors.white,
-                      elevation: 0,
-                      child: const Icon(Icons.refresh),
                     ),
                   ),
 
@@ -199,44 +202,50 @@ class _HomeScreenState extends State<HomeScreen> {
                   Positioned(
                     bottom: 30,
                     left: 20,
-                    child: FloatingActionButton.small(
-                      heroTag: "btn_download",
+                    child: MediaOverlayActionButton(
+                      key: const Key('btn_download'),
+                      icon: Icons.download,
+                      tooltip: 'Download weather video',
                       onPressed: () async {
                         final city = weatherProvider.city?.replaceAll(' ', '_') ?? "banana_weather";
-                        
+
                         // Use creation date or fallback to now
                         final dt = weatherProvider.lastUpdated ?? DateTime.now();
                         final date = dt.toIso8601String().substring(0, 10); // YYYY-MM-DD
-                        
+
                         final filename = "${city}_$date.mp4";
+                        final screenWidth = MediaQuery.sizeOf(context).width;
+                        final snackWidth = screenWidth > 440 ? 400.0 : null;
                         final messenger = ScaffoldMessenger.of(context);
-                        
+
                         messenger.showSnackBar(
                           SnackBar(
                             content: Text("Downloading $filename..."),
                             duration: const Duration(seconds: 2),
-                            backgroundColor: Colors.black87,
+                            width: snackWidth,
                           ),
                         );
-                        
+
                         try {
                           await downloadFile(weatherProvider.videoUrl!, filename);
                         } catch (_) {
                           if (context.mounted) {
                             messenger.showSnackBar(
-                              const SnackBar(
-                                content: Text("Failed to download video. Please try again."),
-                                duration: Duration(seconds: 3),
-                                backgroundColor: Colors.redAccent,
+                              SnackBar(
+                                content: Text(
+                                  "Failed to download video. Please try again.",
+                                  style: TextStyle(
+                                    color: colorScheme.onErrorContainer,
+                                  ),
+                                ),
+                                duration: const Duration(seconds: 3),
+                                backgroundColor: colorScheme.errorContainer,
+                                width: snackWidth,
                               ),
                             );
                           }
                         }
                       },
-                      backgroundColor: Colors.white.withValues(alpha: 0.2),
-                      foregroundColor: Colors.white,
-                      elevation: 0,
-                      child: const Icon(Icons.download),
                     ),
                   ),
 
@@ -261,13 +270,12 @@ class _HomeScreenState extends State<HomeScreen> {
                               textAlign: TextAlign.center,
                             ),
                           ),
-                          IconButton(
+                          AccessibleIconButton(
+                            label: 'Dismiss error message',
                             icon: Icon(Icons.close, color: colorScheme.onErrorContainer, size: 20),
                             onPressed: () {
                               weatherProvider.clearError();
                             },
-                            padding: EdgeInsets.zero,
-                            constraints: const BoxConstraints(),
                           ),
                         ],
                       ),
