@@ -4,6 +4,8 @@ package config
 import (
 	"fmt"
 	"os"
+	"strconv"
+	"time"
 
 	"github.com/joho/godotenv"
 )
@@ -23,12 +25,28 @@ type Config struct {
 	Port             string
 	GeminiImageModel string
 	VeoVideoModel    string
+
+	// Rate limiting, concurrency, timeout, and optional authentication settings.
+	WeatherRatePerMin    float64
+	WeatherRateBurst     int
+	PresetsRatePerMin    float64
+	PresetsRateBurst     int
+	WeatherMaxConcurrent int
+	WeatherTimeout       time.Duration
+	APIAuthToken         string
 }
 
 // DefaultModelIDs defines the default Vertex AI model identifiers for image and video generation.
 const (
 	DefaultImageModel = "gemini-nano-banana-2.1"
 	DefaultVideoModel = "veo-3.1-lite-generate-001"
+
+	DefaultWeatherRatePerMin    = 6.0
+	DefaultWeatherRateBurst     = 5
+	DefaultPresetsRatePerMin    = 60.0
+	DefaultPresetsRateBurst     = 20
+	DefaultWeatherMaxConcurrent = 20
+	DefaultWeatherTimeout       = 3 * time.Minute
 )
 
 // Load reads .env files and environment variables, validating required fields.
@@ -45,13 +63,20 @@ func Load() (*Config, error) {
 		// users to set it to "global" for the image models), but IMAGE_LOCATION wins.
 		ImageLocation: firstNonEmpty(os.Getenv("IMAGE_LOCATION"), os.Getenv("GOOGLE_CLOUD_LOCATION"), "global"),
 		// Veo requires a regional endpoint; it never runs at "global".
-		VideoLocation:    getEnvOr("VEO_LOCATION", "us-central1"),
-		BucketName:       os.Getenv("GENMEDIA_BUCKET"),
-		DatabaseID:       getEnvOr("FIRESTORE_DATABASE", "(default)"),
-		GoogleMapsKey:    os.Getenv("GOOGLE_MAPS_API_KEY"),
-		Port:             getEnvOr("PORT", "8080"),
-		GeminiImageModel: getEnvOr("GEMINI_IMAGE", DefaultImageModel),
-		VeoVideoModel:    getEnvOr("VEO_MODEL", DefaultVideoModel),
+		VideoLocation:        getEnvOr("VEO_LOCATION", "us-central1"),
+		BucketName:           os.Getenv("GENMEDIA_BUCKET"),
+		DatabaseID:           getEnvOr("FIRESTORE_DATABASE", "(default)"),
+		GoogleMapsKey:        os.Getenv("GOOGLE_MAPS_API_KEY"),
+		Port:                 getEnvOr("PORT", "8080"),
+		GeminiImageModel:     getEnvOr("GEMINI_IMAGE", DefaultImageModel),
+		VeoVideoModel:        getEnvOr("VEO_MODEL", DefaultVideoModel),
+		WeatherRatePerMin:    getEnvFloatOr("WEATHER_RATE_LIMIT_PER_MIN", DefaultWeatherRatePerMin),
+		WeatherRateBurst:     getEnvIntOr("WEATHER_RATE_BURST", DefaultWeatherRateBurst),
+		PresetsRatePerMin:    getEnvFloatOr("PRESETS_RATE_LIMIT_PER_MIN", DefaultPresetsRatePerMin),
+		PresetsRateBurst:     getEnvIntOr("PRESETS_RATE_BURST", DefaultPresetsRateBurst),
+		WeatherMaxConcurrent: getEnvIntOr("WEATHER_MAX_CONCURRENT", DefaultWeatherMaxConcurrent),
+		WeatherTimeout:       time.Duration(getEnvIntOr("WEATHER_TIMEOUT_SECONDS", int(DefaultWeatherTimeout.Seconds()))) * time.Second,
+		APIAuthToken:         os.Getenv("API_AUTH_TOKEN"),
 	}
 
 	if cfg.ProjectID == "" {
@@ -70,6 +95,24 @@ func Load() (*Config, error) {
 func getEnvOr(key, defaultVal string) string {
 	if v := os.Getenv(key); v != "" {
 		return v
+	}
+	return defaultVal
+}
+
+func getEnvIntOr(key string, defaultVal int) int {
+	if v := os.Getenv(key); v != "" {
+		if parsed, err := strconv.Atoi(v); err == nil && parsed > 0 {
+			return parsed
+		}
+	}
+	return defaultVal
+}
+
+func getEnvFloatOr(key string, defaultVal float64) float64 {
+	if v := os.Getenv(key); v != "" {
+		if parsed, err := strconv.ParseFloat(v, 64); err == nil && parsed > 0 {
+			return parsed
+		}
 	}
 	return defaultVal
 }

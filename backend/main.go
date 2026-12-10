@@ -60,19 +60,25 @@ func main() {
 	weatherService := weather.NewService(mapsService, genaiService, storageService, dbService)
 
 	handler := &api.Handler{
-		DB:      dbService,
-		Weather: weatherService,
+		DB:             dbService,
+		Weather:        weatherService,
+		WeatherTimeout: cfg.WeatherTimeout,
 	}
 
 	r := chi.NewRouter()
 	r.Use(middleware.Logger)
 	r.Use(middleware.Recoverer)
 
-	// API Routes
-	r.Route("/api", func(r chi.Router) {
-		r.Get("/weather", handler.HandleGetWeather)
-		r.Get("/presets", handler.HandleGetPresets)
+	// API Routes (with per-IP rate limiting, concurrency cap, and optional auth)
+	cleanupAPI := api.MountAPIRoutes(r, handler, api.RouteOptions{
+		WeatherRatePerMin:    cfg.WeatherRatePerMin,
+		WeatherRateBurst:     cfg.WeatherRateBurst,
+		PresetsRatePerMin:    cfg.PresetsRatePerMin,
+		PresetsRateBurst:     cfg.PresetsRateBurst,
+		WeatherMaxConcurrent: cfg.WeatherMaxConcurrent,
+		APIAuthToken:         cfg.APIAuthToken,
 	})
+	defer cleanupAPI()
 
 	// Static Files (Frontend)
 	workDir, _ := os.Getwd()

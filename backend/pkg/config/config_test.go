@@ -141,3 +141,72 @@ func TestLoadLocationPrecedence(t *testing.T) {
 		})
 	}
 }
+
+func TestLoadRateLimitAndAuthConfig(t *testing.T) {
+	os.Clearenv()
+	t.Cleanup(os.Clearenv)
+
+	os.Setenv("GOOGLE_CLOUD_PROJECT", "test-project")
+	os.Setenv("GENMEDIA_BUCKET", "test-bucket")
+	os.Setenv("GOOGLE_MAPS_API_KEY", "test-key")
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load() defaults error = %v", err)
+	}
+	if cfg.WeatherRatePerMin != DefaultWeatherRatePerMin {
+		t.Errorf("WeatherRatePerMin = %v, want %v", cfg.WeatherRatePerMin, DefaultWeatherRatePerMin)
+	}
+	if cfg.WeatherRateBurst != DefaultWeatherRateBurst {
+		t.Errorf("WeatherRateBurst = %d, want %d", cfg.WeatherRateBurst, DefaultWeatherRateBurst)
+	}
+	if cfg.PresetsRatePerMin != DefaultPresetsRatePerMin {
+		t.Errorf("PresetsRatePerMin = %v, want %v", cfg.PresetsRatePerMin, DefaultPresetsRatePerMin)
+	}
+	if cfg.PresetsRateBurst != DefaultPresetsRateBurst {
+		t.Errorf("PresetsRateBurst = %d, want %d", cfg.PresetsRateBurst, DefaultPresetsRateBurst)
+	}
+	if cfg.WeatherMaxConcurrent != DefaultWeatherMaxConcurrent {
+		t.Errorf("WeatherMaxConcurrent = %d, want %d", cfg.WeatherMaxConcurrent, DefaultWeatherMaxConcurrent)
+	}
+	if cfg.WeatherTimeout != DefaultWeatherTimeout {
+		t.Errorf("WeatherTimeout = %v, want %v", cfg.WeatherTimeout, DefaultWeatherTimeout)
+	}
+	if cfg.APIAuthToken != "" {
+		t.Errorf("APIAuthToken = %q, want empty", cfg.APIAuthToken)
+	}
+
+	os.Setenv("WEATHER_RATE_LIMIT_PER_MIN", "12")
+	os.Setenv("WEATHER_RATE_BURST", "3")
+	os.Setenv("PRESETS_RATE_LIMIT_PER_MIN", "120")
+	os.Setenv("PRESETS_RATE_BURST", "30")
+	os.Setenv("WEATHER_MAX_CONCURRENT", "8")
+	os.Setenv("WEATHER_TIMEOUT_SECONDS", "90")
+	os.Setenv("API_AUTH_TOKEN", "secret-token")
+
+	cfg, err = Load()
+	if err != nil {
+		t.Fatalf("Load() overrides error = %v", err)
+	}
+	if cfg.WeatherRatePerMin != 12 {
+		t.Errorf("WeatherRatePerMin = %v, want 12", cfg.WeatherRatePerMin)
+	}
+	if cfg.WeatherRateBurst != 3 {
+		t.Errorf("WeatherRateBurst = %d, want 3", cfg.WeatherRateBurst)
+	}
+	if cfg.PresetsRatePerMin != 120 {
+		t.Errorf("PresetsRatePerMin = %v, want 120", cfg.PresetsRatePerMin)
+	}
+	if cfg.PresetsRateBurst != 30 {
+		t.Errorf("PresetsRateBurst = %d, want 30", cfg.PresetsRateBurst)
+	}
+	if cfg.WeatherMaxConcurrent != 8 {
+		t.Errorf("WeatherMaxConcurrent = %d, want 8", cfg.WeatherMaxConcurrent)
+	}
+	if cfg.WeatherTimeout.Seconds() != 90 {
+		t.Errorf("WeatherTimeout = %v, want 90s", cfg.WeatherTimeout)
+	}
+	if cfg.APIAuthToken != "secret-token" {
+		t.Errorf("APIAuthToken = %q, want %q", cfg.APIAuthToken, "secret-token")
+	}
+}

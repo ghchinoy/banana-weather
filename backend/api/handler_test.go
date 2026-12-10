@@ -4,13 +4,19 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
+	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"banana-weather/pkg/database"
 	"banana-weather/pkg/weather"
+
+	"github.com/go-chi/chi/v5"
 )
 
 // -- Minimal fakes implementing the exported weather interfaces --
@@ -252,5 +258,250 @@ func TestSanitizeSSEField_StripsCRLF(t *testing.T) {
 	want := "London  event: injected data: payload"
 	if got != want {
 		t.Errorf("sanitizeSSEField(multiline) = %q, want %q", got, want)
+	}
+}
+
+type slowGenAI struct {
+	delay time.Duration
+}
+
+func (s *slowGenAI) GenerateImage(ctx context.Context, city, extra string, mode int) (string, error) {
+	select {
+	case <-time.After(s.delay):
+		return "base64", nil
+	case <-ctx.Done():
+		return "", ctx.Err()
+	}
+}
+
+func (s *slowGenAI) GenerateVideo(ctx context.Context, inputURI, prompt string) (string, error) {
+	return "", nil
+}
+
+func TestHandleGetWeather_EnforcesRequestDeadline(t *testing.T) {
+	svc := weather.NewService(
+		&fakeMaps{resolvedCity: "Berlin, Germany"},
+		&slowGenAI{delay: 5 * time.Second},
+		&fakeStorage{},
+		&fakeDB{err: fmt.Errorf("not found")},
+	)
+	h := &Handler{
+		Weather:        svc,
+		WeatherTimeout: 60 * time.Millisecond,
+	}
+
+	start := time.Now()
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/api/weather?city=Berlin", nil)
+	h.HandleGetWeather(rec, req)
+	elapsed := time.Since(start)
+
+	if elapsed > 1*time.Second {
+		t.Fatalf("HandleGetWeather took %v, expected cancellation near 60ms deadline", elapsed)
+	}
+
+	events := parseSSE(t, rec.Body.String())
+	errEv, ok := firstEvent(events, "error")
+	if !ok {
+		t.Fatalf("expected error SSE event on deadline exceeded, got events %v", eventNames(events))
+	}
+	if errEv.data != "Request timed out." {
+		t.Errorf("error event = %q, want %q", errEv.data, "Request timed out.")
+	}
+}
+
+type trackingMaps struct {
+	calls atomic.Int32
+	delay time.Duration
+}
+
+func (m *trackingMaps) GetReverseGeocoding(ctx context.Context, lat, lng float64) (string, error) {
+	m.calls.Add(1)
+	return "Coord City", nil
+}
+
+func (m *trackingMaps) GetCityLocation(ctx context.Context, city string) (string, float64, float64, error) {
+	m.calls.Add(1)
+	if m.delay > 0 {
+		time.Sleep(m.delay)
+	}
+	return city + ", USA", 0, 0, nil
+}
+
+type trackingGenAI struct {
+	imageCalls atomic.Int32
+	videoCalls atomic.Int32
+	delay      time.Duration
+}
+
+func (g *trackingGenAI) GenerateImage(ctx context.Context, city, extra string, mode int) (string, error) {
+	g.imageCalls.Add(1)
+	if g.delay > 0 {
+		time.Sleep(g.delay)
+	}
+	return "img-b64", nil
+}
+
+func (g *trackingGenAI) GenerateVideo(ctx context.Context, inputURI, prompt string) (string, error) {
+	g.videoCalls.Add(1)
+	if g.delay > 0 {
+		time.Sleep(g.delay)
+	}
+	return "gs://bucket/video.mp4", nil
+}
+
+type trackingStorage struct {
+	uploadCalls atomic.Int32
+}
+
+func (s *trackingStorage) UploadImage(ctx context.Context, data, name string) (string, string, error) {
+	s.uploadCalls.Add(1)
+	return "gs://bucket/img.png", "https://storage.googleapis.com/bucket/img.png", nil
+}
+
+type trackingDB struct {
+	mu          sync.RWMutex
+	locs        map[string]database.Location
+	getCalls    atomic.Int32
+	presetCalls atomic.Int32
+}
+
+func (d *trackingDB) GetLocation(ctx context.Context, id string) (*database.Location, error) {
+	d.getCalls.Add(1)
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	if loc, ok := d.locs[id]; ok {
+		c := loc
+		return &c, nil
+	}
+	return nil, fmt.Errorf("not found")
+}
+
+func (d *trackingDB) UpsertLocation(ctx context.Context, loc database.Location) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.locs == nil {
+		d.locs = make(map[string]database.Location)
+	}
+	d.locs[loc.ID] = loc
+	return nil
+}
+
+func (d *trackingDB) GetPresets(ctx context.Context) ([]database.Location, error) {
+	d.presetCalls.Add(1)
+	return []database.Location{{ID: "tokyo", Name: "Tokyo, Japan"}}, nil
+}
+
+func TestAPIRoutes_TwoPhaseDeduplicationAndRateLimitProof(t *testing.T) {
+	mapsSvc := &trackingMaps{delay: 20 * time.Millisecond}
+	genaiSvc := &trackingGenAI{delay: 40 * time.Millisecond}
+	storageSvc := &trackingStorage{}
+	dbSvc := &trackingDB{}
+
+	weatherSvc := weather.NewService(mapsSvc, genaiSvc, storageSvc, dbSvc)
+	h := &Handler{
+		DB:             dbSvc,
+		Weather:        weatherSvc,
+		WeatherTimeout: 10 * time.Second,
+	}
+
+	r := chi.NewRouter()
+	cleanup := MountAPIRoutes(r, h, DefaultRouteOptions())
+	defer cleanup()
+
+	ts := httptest.NewServer(r)
+	defer ts.Close()
+	client := ts.Client()
+
+	// Phase 1: 10 concurrent unauthenticated requests for the same uncached city
+	var wg sync.WaitGroup
+	for i := 0; i < 10; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			resp, err := client.Get(ts.URL + "/api/weather?city=Austin")
+			if err != nil {
+				t.Errorf("Phase 1 GET failed: %v", err)
+				return
+			}
+			_, _ = io.Copy(io.Discard, resp.Body)
+			resp.Body.Close()
+		}()
+	}
+	wg.Wait()
+
+	if img := genaiSvc.imageCalls.Load(); img != 1 {
+		t.Errorf("Phase 1 GenerateImage calls = %d, want 1", img)
+	}
+	if vid := genaiSvc.videoCalls.Load(); vid != 1 {
+		t.Errorf("Phase 1 GenerateVideo calls = %d, want 1", vid)
+	}
+	if up := storageSvc.uploadCalls.Load(); up != 1 {
+		t.Errorf("Phase 1 UploadImage calls = %d, want 1", up)
+	}
+
+	// Reset counters for Phase 2 (burst for a fresh client IP)
+	mapsSvc.calls.Store(0)
+	genaiSvc.imageCalls.Store(0)
+	genaiSvc.videoCalls.Store(0)
+	storageSvc.uploadCalls.Store(0)
+	dbSvc.getCalls.Store(0)
+
+	// Phase 2: 10 rapid sequential requests for distinct cities from a single IP
+	const burstLimit = 5
+	var okCount, rateLimitedCount int
+	for i := 0; i < 10; i++ {
+		req, _ := http.NewRequest(http.MethodGet, fmt.Sprintf("%s/api/weather?city=City%d", ts.URL, i), nil)
+		req.Header.Set("X-Forwarded-For", "198.51.100.99")
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("Phase 2 GET %d failed: %v", i, err)
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
+
+		switch resp.StatusCode {
+		case http.StatusOK:
+			okCount++
+		case http.StatusTooManyRequests:
+			rateLimitedCount++
+			if resp.Header.Get("Retry-After") == "" {
+				t.Errorf("Phase 2 request %d missing Retry-After header", i)
+			}
+		default:
+			t.Errorf("Phase 2 request %d unexpected status %d", i, resp.StatusCode)
+		}
+	}
+
+	if okCount != burstLimit {
+		t.Errorf("Phase 2 200 OK count = %d, want %d", okCount, burstLimit)
+	}
+	if rateLimitedCount != 10-burstLimit {
+		t.Errorf("Phase 2 429 Too Many Requests count = %d, want %d", rateLimitedCount, 10-burstLimit)
+	}
+	// Verify rate-limited requests never invoked paid downstream services.
+	if got := mapsSvc.calls.Load(); got != burstLimit {
+		t.Errorf("Phase 2 Maps calls = %d, want %d (excess must not reach Maps)", got, burstLimit)
+	}
+	if got := genaiSvc.imageCalls.Load(); got != burstLimit {
+		t.Errorf("Phase 2 GenerateImage calls = %d, want %d (excess must not reach GenAI)", got, burstLimit)
+	}
+	if got := storageSvc.uploadCalls.Load(); got != burstLimit {
+		t.Errorf("Phase 2 UploadImage calls = %d, want %d (excess must not reach Storage)", got, burstLimit)
+	}
+
+	// Verify /api/presets has a higher burst allowance than /api/weather.
+	for i := 0; i < 10; i++ {
+		req, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/presets", nil)
+		req.Header.Set("X-Forwarded-For", "198.51.100.99")
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("presets GET %d failed: %v", i, err)
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("presets request %d status = %d, want 200 (more lenient than /api/weather)", i, resp.StatusCode)
+		}
 	}
 }
