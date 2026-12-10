@@ -11,7 +11,12 @@ import '../widgets/preset_drawer.dart';
 import '../utils/download_helper.dart';
 
 class HomeScreen extends StatefulWidget {
-  const HomeScreen({super.key});
+  const HomeScreen({
+    super.key,
+    @visibleForTesting this.videoControllerBuilder,
+  });
+
+  final VideoPlayerController Function(Uri url)? videoControllerBuilder;
 
   @override
   State<HomeScreen> createState() => _HomeScreenState();
@@ -20,6 +25,9 @@ class HomeScreen extends StatefulWidget {
 class _HomeScreenState extends State<HomeScreen> {
   VideoPlayerController? _videoController;
   String? _currentVideoUrl;
+  bool _isPlaying = false;
+  bool _userPaused = false;
+  int _videoInitGeneration = 0;
 
   @override
   void initState() {
@@ -35,43 +43,107 @@ class _HomeScreenState extends State<HomeScreen> {
     super.dispose();
   }
 
-  Future<void> _initializeVideo(String url) async {
-    // Hack: If URL is gs://, we can't play it.
-    if (!url.startsWith('http')) return;
+  Future<void> _initializeVideo(
+    String url, {
+    required bool disableAnimations,
+  }) async {
+    // Dispose any existing controller before switching or skipping non-HTTP URLs,
+    // rebuilding immediately so we never render a disposed VideoPlayer.
+    final hadActiveVideo = _videoController != null || _isPlaying;
+    _disposeVideo();
+    if (hadActiveVideo && mounted) {
+      setState(() {});
+    }
 
-    // Dispose previous controller if any
-    _videoController?.dispose();
-    _videoController = null;
+    // Hack: If URL is gs://, we can't play it.
+    if (!url.startsWith('http')) {
+      _currentVideoUrl = url;
+      return;
+    }
+
+    final generation = _videoInitGeneration;
     _currentVideoUrl = url;
 
-    final controller = VideoPlayerController.networkUrl(Uri.parse(url));
+    final uri = Uri.parse(url);
+    final controller =
+        widget.videoControllerBuilder?.call(uri) ??
+        VideoPlayerController.networkUrl(uri);
 
     try {
       await controller.initialize();
-      if (!mounted || _currentVideoUrl != url) {
+      if (!mounted || generation != _videoInitGeneration) {
         await controller.dispose();
         return;
       }
+
       await controller.setVolume(0.0); // Mute to allow auto-play on web
       await controller.setLooping(true);
-      await controller.play();
-      if (mounted && _currentVideoUrl == url) {
-        setState(() {
-          _videoController = controller;
-        });
-      } else {
-        await controller.dispose();
+
+      if (!disableAnimations && !_userPaused) {
+        try {
+          await controller.play();
+        } catch (e) {
+          debugPrint("Video autoplay blocked or failed: $e");
+        }
       }
+
+      if (!mounted || generation != _videoInitGeneration) {
+        await controller.dispose();
+        return;
+      }
+
+      controller.addListener(_onVideoControllerUpdate);
+      setState(() {
+        _videoController = controller;
+        _currentVideoUrl = url;
+        _isPlaying = controller.value.isPlaying;
+      });
     } catch (e) {
       await controller.dispose();
       debugPrint("Video initialization failed: $e");
     }
   }
 
+  void _onVideoControllerUpdate() {
+    if (!mounted) return;
+    final isPlaying = _videoController?.value.isPlaying ?? false;
+    if (isPlaying != _isPlaying) {
+      setState(() {
+        _isPlaying = isPlaying;
+      });
+    }
+  }
+
+  Future<void> _toggleVideoPlayback() async {
+    final controller = _videoController;
+    if (controller == null || !controller.value.isInitialized) return;
+
+    if (controller.value.isPlaying) {
+      _userPaused = true;
+      await controller.pause();
+    } else {
+      _userPaused = false;
+      try {
+        await controller.play();
+      } catch (e) {
+        debugPrint("Video playback failed: $e");
+      }
+    }
+
+    if (mounted && identical(_videoController, controller)) {
+      setState(() {
+        _isPlaying = controller.value.isPlaying;
+      });
+    }
+  }
+
   void _disposeVideo() {
+    _videoInitGeneration++;
+    _videoController?.removeListener(_onVideoControllerUpdate);
     _videoController?.dispose();
     _videoController = null;
     _currentVideoUrl = null;
+    _isPlaying = false;
   }
 
   @override
@@ -81,15 +153,22 @@ class _HomeScreenState extends State<HomeScreen> {
     final colorScheme = Theme.of(context).colorScheme;
 
     // Check for video update
-    if (weatherProvider.videoUrl == null && _videoController != null) {
-       _disposeVideo();
+    if (weatherProvider.videoUrl == null &&
+        (_videoController != null || _currentVideoUrl != null)) {
+      _disposeVideo();
     }
     if (weatherProvider.videoUrl != null && weatherProvider.videoUrl != _currentVideoUrl) {
-      _currentVideoUrl = weatherProvider.videoUrl;
+      final videoUrl = weatherProvider.videoUrl!;
+      final disableAnimations = MediaQuery.disableAnimationsOf(context);
+      _currentVideoUrl = videoUrl;
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        _initializeVideo(weatherProvider.videoUrl!);
+        if (!mounted || _currentVideoUrl != videoUrl) return;
+        _initializeVideo(videoUrl, disableAnimations: disableAnimations);
       });
     }
+
+    final isVideoInitialized =
+        _videoController != null && _videoController!.value.isInitialized;
 
     return Scaffold(
       appBar: AppBar(
@@ -159,7 +238,7 @@ class _HomeScreenState extends State<HomeScreen> {
                   ),
 
                 // Video Layer
-                if (_videoController != null && _videoController!.value.isInitialized)
+                if (isVideoInitialized)
                   Positioned.fill(
                     child: FittedBox(
                       fit: BoxFit.cover,
@@ -194,6 +273,24 @@ class _HomeScreenState extends State<HomeScreen> {
                       onPressed: () {
                         weatherProvider.fetchWeather(city: weatherProvider.city!);
                       },
+                    ),
+                  ),
+
+                // Play/Pause Button (Bottom Center)
+                if (isVideoInitialized)
+                  Positioned(
+                    bottom: 30,
+                    left: 0,
+                    right: 0,
+                    child: Center(
+                      child: MediaOverlayActionButton(
+                        key: const Key('btn_play_pause'),
+                        icon: _isPlaying ? Icons.pause : Icons.play_arrow,
+                        tooltip: _isPlaying
+                            ? 'Pause background video'
+                            : 'Play background video',
+                        onPressed: _toggleVideoPlayback,
+                      ),
                     ),
                   ),
 
