@@ -7,6 +7,7 @@ import (
 	"log"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"banana-weather/pkg/config"
@@ -17,6 +18,32 @@ import (
 
 	"github.com/spf13/cobra"
 )
+
+const defaultBatchConcurrency = 4
+
+type presetStore interface {
+	GetPresets(ctx context.Context) ([]database.Location, error)
+	GetLocation(ctx context.Context, id string) (*database.Location, error)
+	UpsertLocation(ctx context.Context, loc database.Location) error
+}
+
+type mediaGenerator interface {
+	GenerateImage(ctx context.Context, city string, extraContext string, promptMode int) (string, error)
+	GenerateVideo(ctx context.Context, inputImageURI string, prompt string) (string, error)
+}
+
+type imageUploader interface {
+	UploadImage(ctx context.Context, imageBase64 string, fileName string) (string, string, error)
+}
+
+type batchRow struct {
+	id        string
+	name      string
+	city      string
+	category  string
+	promptCtx string
+	index     int
+}
 
 var generateCmd = &cobra.Command{
 	Use:     "generate",
@@ -43,6 +70,7 @@ func init() {
 	generateCmd.Flags().String("csv", "", "Path to CSV file (format: id,name,city,category,context)")
 	generateCmd.Flags().Bool("force", false, "Force overwrite existing preset media")
 	generateCmd.Flags().Bool("dry-run", false, "Validate inputs and preview generation plan without calling Vertex AI or writing to GCS/Firestore")
+	generateCmd.Flags().Int("concurrency", defaultBatchConcurrency, "Maximum number of concurrent workers for batch CSV processing")
 
 	// Single mode flags
 	generateCmd.Flags().String("city", "", "City name or concept to render")
@@ -57,9 +85,14 @@ func runGenerate(cmd *cobra.Command, args []string) error {
 	csvPath, _ := cmd.Flags().GetString("csv")
 	force, _ := cmd.Flags().GetBool("force")
 	dryRun, _ := cmd.Flags().GetBool("dry-run")
+	concurrency, _ := cmd.Flags().GetInt("concurrency")
 	id, _ := cmd.Flags().GetString("id")
 	city, _ := cmd.Flags().GetString("city")
 	name, _ := cmd.Flags().GetString("name")
+
+	if concurrency < 1 {
+		return fmt.Errorf("--concurrency must be at least 1, got %d", concurrency)
+	}
 
 	if csvPath != "" && (id != "" || city != "" || name != "") {
 		fmt.Fprintln(os.Stderr, "Hint: use either '--csv <file>' for batch mode OR '--id/--name/--city' for single mode, not both.")
@@ -106,7 +139,7 @@ func runGenerate(cmd *cobra.Command, args []string) error {
 	defer dbService.Close()
 
 	if csvPath != "" {
-		if err := runBatchMode(ctx, csvPath, force, genaiService, storageService, dbService); err != nil {
+		if err := runBatchMode(ctx, csvPath, force, concurrency, genaiService, storageService, dbService); err != nil {
 			return err
 		}
 		log.Println("Done.")
@@ -146,8 +179,12 @@ func previewBatchCSV(csvPath string) error {
 	return nil
 }
 
-func runBatchMode(ctx context.Context, csvPath string, force bool, gs *genai.Service, ss *storage.Service, db *database.Client) error {
-	log.Printf("Running in Batch Mode from %q (force: %v)", csvPath, force)
+func runBatchMode(ctx context.Context, csvPath string, force bool, concurrency int, gs mediaGenerator, ss imageUploader, db presetStore) error {
+	if concurrency < 1 {
+		return fmt.Errorf("concurrency must be at least 1, got %d", concurrency)
+	}
+
+	log.Printf("Running in Batch Mode from %q (force: %v, concurrency: %d)", csvPath, force, concurrency)
 	f, err := os.Open(csvPath)
 	if err != nil {
 		return fmt.Errorf("failed to open CSV %q: %w", csvPath, err)
@@ -159,6 +196,66 @@ func runBatchMode(ctx context.Context, csvPath string, force bool, gs *genai.Ser
 	if err != nil {
 		return fmt.Errorf("failed to read CSV %q: %w", csvPath, err)
 	}
+
+	rows := parseBatchRows(records)
+	if len(rows) == 0 {
+		return nil
+	}
+
+	var presetsByID map[string]database.Location
+	if !force {
+		presets, err := db.GetPresets(ctx)
+		if err != nil {
+			return fmt.Errorf("failed to prefetch presets: %w", err)
+		}
+		presetsByID = make(map[string]database.Location, len(presets))
+		for _, loc := range presets {
+			if loc.ID != "" {
+				presetsByID[loc.ID] = loc
+			}
+		}
+	}
+
+	workerCount := concurrency
+	if workerCount > len(rows) {
+		workerCount = len(rows)
+	}
+
+	jobs := make(chan batchRow)
+	var wg sync.WaitGroup
+	for range workerCount {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for row := range jobs {
+				if ctx.Err() != nil {
+					return
+				}
+				processBatchRow(ctx, row, len(rows), force, presetsByID, gs, ss, db)
+			}
+		}()
+	}
+
+dispatchLoop:
+	for _, row := range rows {
+		if ctx.Err() != nil {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			break dispatchLoop
+		case jobs <- row:
+		}
+	}
+	close(jobs)
+	wg.Wait()
+
+	return ctx.Err()
+}
+
+func parseBatchRows(records [][]string) []batchRow {
+	rows := make([]batchRow, 0, len(records))
+	seen := make(map[string]struct{}, len(records))
 
 	for i, row := range records {
 		if i == 0 {
@@ -182,41 +279,78 @@ func runBatchMode(ctx context.Context, csvPath string, force bool, gs *genai.Ser
 			continue
 		}
 
-		existing, err := db.GetLocation(ctx, pID)
-		exists := err == nil && existing != nil
+		if _, dup := seen[pID]; dup {
+			log.Printf("Skipping duplicate ID %q on row %d", pID, i+1)
+			continue
+		}
+		seen[pID] = struct{}{}
 
-		if exists && !force {
-			log.Printf("Skipping generation for [%s], updating metadata only.", pID)
-			existing.Name = pName
-			existing.Category = pCat
-			existing.IsPreset = true
-			if err := db.UpsertLocation(ctx, *existing); err != nil {
-				log.Printf("Failed to patch %s: %v", pID, err)
+		rows = append(rows, batchRow{
+			id:        pID,
+			name:      pName,
+			city:      pCity,
+			category:  pCat,
+			promptCtx: pCtx,
+			index:     len(rows) + 1,
+		})
+	}
+	return rows
+}
+
+func processBatchRow(
+	ctx context.Context,
+	row batchRow,
+	total int,
+	force bool,
+	presetsByID map[string]database.Location,
+	gs mediaGenerator,
+	ss imageUploader,
+	db presetStore,
+) {
+	if !force {
+		existing, exists := presetsByID[row.id]
+		if !exists {
+			// db.GetPresets only returns documents with is_preset == true;
+			// fall back to GetLocation to preserve metadata-only updates for
+			// existing user-generated documents.
+			loc, err := db.GetLocation(ctx, row.id)
+			if err == nil && loc != nil {
+				existing = *loc
+				exists = true
 			}
-			continue
 		}
 
-		log.Printf("Processing [%d/%d]: %s (%s)", i, len(records)-1, pName, pID)
-		imgURL, vidURL, err := processPreset(ctx, gs, ss, pID, pCity, pCtx, 0)
-		if err != nil {
-			log.Printf("Error processing %s: %v", pID, err)
-			continue
-		}
-
-		loc := database.Location{
-			ID:        pID,
-			Name:      pName,
-			Category:  pCat,
-			CityQuery: pCity,
-			ImageURL:  imgURL,
-			VideoURL:  vidURL,
-			IsPreset:  true,
-		}
-		if err := db.UpsertLocation(ctx, loc); err != nil {
-			log.Printf("Failed to save %s: %v", pID, err)
+		if exists {
+			log.Printf("Skipping generation for [%s], updating metadata only.", row.id)
+			existing.Name = row.name
+			existing.Category = row.category
+			existing.IsPreset = true
+			if err := db.UpsertLocation(ctx, existing); err != nil {
+				log.Printf("Failed to patch %s: %v", row.id, err)
+			}
+			return
 		}
 	}
-	return nil
+
+	log.Printf("Processing [%d/%d]: %s (%s)", row.index, total, row.name, row.id)
+	imgURL, vidURL, err := processPreset(ctx, gs, ss, row.id, row.city, row.promptCtx, 0)
+	if err != nil {
+		log.Printf("Error processing %s: %v", row.id, err)
+		return
+	}
+
+	loc := database.Location{
+		ID:        row.id,
+		Name:      row.name,
+		Category:  row.category,
+		CityQuery: row.city,
+		ImageURL:  imgURL,
+		VideoURL:  vidURL,
+		IsPreset:  true,
+	}
+	if err := db.UpsertLocation(ctx, loc); err != nil {
+		log.Printf("Failed to save %s: %v", row.id, err)
+	}
 }
 
 func runSingleMode(ctx context.Context, cmd *cobra.Command, force bool, gs *genai.Service, ss *storage.Service, db *database.Client) error {
@@ -264,7 +398,7 @@ func runSingleMode(ctx context.Context, cmd *cobra.Command, force bool, gs *gena
 	return nil
 }
 
-func processPreset(ctx context.Context, gs *genai.Service, ss *storage.Service, id, city, promptCtx string, style int) (string, string, error) {
+func processPreset(ctx context.Context, gs mediaGenerator, ss imageUploader, id, city, promptCtx string, style int) (string, string, error) {
 	// 1. Generate Image
 	log.Printf("Generating image for %q (style: %d)...", city, style)
 	imgBase64, err := gs.GenerateImage(ctx, city, promptCtx, style)
