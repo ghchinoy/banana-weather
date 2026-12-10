@@ -1,16 +1,23 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"log"
+	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"banana-weather/pkg/database"
 	"banana-weather/pkg/weather"
+
+	"github.com/go-chi/chi/v5"
 )
 
 // -- Minimal fakes implementing the exported weather interfaces --
@@ -252,5 +259,243 @@ func TestSanitizeSSEField_StripsCRLF(t *testing.T) {
 	want := "London  event: injected data: payload"
 	if got != want {
 		t.Errorf("sanitizeSSEField(multiline) = %q, want %q", got, want)
+	}
+}
+
+func TestHandleGetWeather_PreventsLogInjection(t *testing.T) {
+	svc := weather.NewService(
+		&fakeMaps{resolvedCity: "Paris, France"},
+		&fakeGenAI{},
+		&fakeStorage{},
+		&fakeDB{loc: &database.Location{
+			ID:          "paris_france",
+			Name:        "Paris, France",
+			ImageURL:    "http://cached/image.png",
+			LastUpdated: time.Now(),
+		}},
+	)
+	h := &Handler{Weather: svc}
+
+	origOut := log.Writer()
+	t.Cleanup(func() { log.SetOutput(origOut) })
+
+	tests := []struct {
+		name          string
+		query         string
+		forgedPrefix  string
+		wantLogSubstr string
+	}{
+		{
+			name:          "newline in city query",
+			query:         "/api/weather?city=Paris%0AFORGED_CITY_LOG_ENTRY",
+			forgedPrefix:  "FORGED_CITY_LOG_ENTRY",
+			wantLogSubstr: `"Paris\nFORGED_CITY_LOG_ENTRY"`,
+		},
+		{
+			name:          "newline in lat query",
+			query:         "/api/weather?lat=10%0AFORGED_LAT_LOG_ENTRY&lng=20",
+			forgedPrefix:  "FORGED_LAT_LOG_ENTRY",
+			wantLogSubstr: `"10\nFORGED_LAT_LOG_ENTRY"`,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var logBuf bytes.Buffer
+			log.SetOutput(&logBuf)
+
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequest("GET", tc.query, nil)
+			h.HandleGetWeather(rec, req)
+
+			logs := logBuf.String()
+			for _, line := range strings.Split(logs, "\n") {
+				if strings.HasPrefix(line, tc.forgedPrefix) {
+					t.Fatalf("forged log line injected: %q", line)
+				}
+			}
+			if !strings.Contains(logs, tc.wantLogSubstr) {
+				t.Errorf("logs = %q, want quoted substring %q", logs, tc.wantLogSubstr)
+			}
+		})
+	}
+}
+
+func TestHandleGetWeather_RejectsOversizedCoordinatesBeforeLogging(t *testing.T) {
+	svc := weather.NewService(
+		&fakeMaps{resolvedCity: "Paris, France"},
+		&fakeGenAI{},
+		&fakeStorage{},
+		&fakeDB{err: fmt.Errorf("not found")},
+	)
+	h := &Handler{Weather: svc}
+
+	origOut := log.Writer()
+	t.Cleanup(func() { log.SetOutput(origOut) })
+
+	oversized := strings.Repeat("9", 500)
+	queries := []string{
+		"/api/weather?lat=" + oversized + "&lng=20",
+		"/api/weather?lat=10&lng=" + oversized,
+		"/api/weather?lat=" + oversized,
+	}
+
+	for _, query := range queries {
+		var logBuf bytes.Buffer
+		log.SetOutput(&logBuf)
+
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest("GET", query, nil)
+		h.HandleGetWeather(rec, req)
+
+		if strings.Contains(logBuf.String(), oversized) {
+			t.Fatalf("oversized coordinate string was written to logs")
+		}
+
+		events := parseSSE(t, rec.Body.String())
+		errEv, ok := firstEvent(events, "error")
+		if !ok || errEv.data != "Invalid coordinates provided." {
+			t.Errorf("error event = (%v, %q), want (true, %q)", ok, errEv.data, "Invalid coordinates provided.")
+		}
+	}
+}
+
+func TestHandleGetWeather_PreservesUnicodeCityInLogs(t *testing.T) {
+	svc := weather.NewService(
+		&fakeMaps{resolvedCity: "München, Germany"},
+		&fakeGenAI{},
+		&fakeStorage{},
+		&fakeDB{loc: &database.Location{
+			ID:          "m_nchen_germany",
+			Name:        "München, Germany",
+			ImageURL:    "http://cached/image.png",
+			LastUpdated: time.Now(),
+		}},
+	)
+	h := &Handler{Weather: svc}
+
+	origOut := log.Writer()
+	t.Cleanup(func() { log.SetOutput(origOut) })
+
+	var logBuf bytes.Buffer
+	log.SetOutput(&logBuf)
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest("GET", "/api/weather?city=M%C3%BCnchen", nil)
+	h.HandleGetWeather(rec, req)
+
+	if !strings.Contains(logBuf.String(), `"München"`) {
+		t.Errorf("logs = %q, want readable Unicode city %q", logBuf.String(), `"München"`)
+	}
+}
+
+type slowGenAI struct {
+	delay      time.Duration
+	imageCalls atomic.Int32
+}
+
+func (s *slowGenAI) GenerateImage(ctx context.Context, city, extra string, mode int) (string, error) {
+	s.imageCalls.Add(1)
+	select {
+	case <-time.After(s.delay):
+		return "base64data", nil
+	case <-ctx.Done():
+		return "", ctx.Err()
+	}
+}
+
+func (s *slowGenAI) GenerateVideo(ctx context.Context, inputURI, prompt string) (string, error) {
+	return "gs://bucket/video.mp4", nil
+}
+
+func TestHandleGetWeather_EnforcesRequestDeadline(t *testing.T) {
+	svc := weather.NewService(
+		&fakeMaps{resolvedCity: "Berlin, Germany"},
+		&slowGenAI{delay: 5 * time.Second},
+		&fakeStorage{},
+		&fakeDB{err: fmt.Errorf("not found")},
+	)
+	h := &Handler{
+		Weather:        svc,
+		WeatherTimeout: 60 * time.Millisecond,
+	}
+
+	start := time.Now()
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/api/weather?city=Berlin", nil)
+	h.HandleGetWeather(rec, req)
+	elapsed := time.Since(start)
+
+	if elapsed > time.Second {
+		t.Fatalf("HandleGetWeather(timeout=60ms) elapsed = %v, want < 1s", elapsed)
+	}
+	events := parseSSE(t, rec.Body.String())
+	errEv, ok := firstEvent(events, "error")
+	if !ok || errEv.data != "Request timed out." {
+		t.Errorf("HandleGetWeather(timeout=60ms) error event = (%v, %q), want (true, %q)", ok, errEv.data, "Request timed out.")
+	}
+}
+
+func TestMountAPIRoutes_CoalescesAcrossIPsAndRateLimitsSingleIP(t *testing.T) {
+	genai := &slowGenAI{delay: 40 * time.Millisecond}
+	svc := weather.NewService(
+		&fakeMaps{resolvedCity: "Osaka, Japan"},
+		genai,
+		&fakeStorage{publicURL: "http://storage/osaka.png", gsURI: "gs://bucket/osaka.png"},
+		&fakeDB{err: fmt.Errorf("not found")},
+	)
+	h := &Handler{Weather: svc}
+
+	r := chi.NewRouter()
+	cleanup := MountAPIRoutes(r, h, APIRouteOptions{
+		WeatherRatePerMin:    6,
+		WeatherRateBurst:     2,
+		PresetsRatePerMin:    60,
+		PresetsRateBurst:     10,
+		MaxConcurrentWeather: 10,
+	})
+	defer cleanup()
+
+	// Phase 1: 5 concurrent callers from distinct IPs coalesce onto 1 GenerateImage call.
+	var wg sync.WaitGroup
+	codes := make([]int, 5)
+	for i := range 5 {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			req := httptest.NewRequest(http.MethodGet, "/api/weather?city=Osaka", nil)
+			req.Header.Set("X-Forwarded-For", fmt.Sprintf("203.0.113.%d", idx+1))
+			rec := httptest.NewRecorder()
+			r.ServeHTTP(rec, req)
+			codes[idx] = rec.Code
+		}(i)
+	}
+	wg.Wait()
+
+	for i, code := range codes {
+		if code != http.StatusOK {
+			t.Errorf("distinct-IP caller %d status = %d, want 200", i, code)
+		}
+	}
+	if got := genai.imageCalls.Load(); got != 1 {
+		t.Errorf("GenerateImage calls across 5 concurrent callers = %d, want 1", got)
+	}
+
+	// Phase 2: Same IP exhausts burst=2 on 3rd request -> HTTP 429.
+	for i := range 2 {
+		req := httptest.NewRequest(http.MethodGet, "/api/weather?city=Osaka", nil)
+		req.Header.Set("X-Forwarded-For", "198.51.100.77")
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("burst request %d status = %d, want 200", i+1, rec.Code)
+		}
+	}
+	req3 := httptest.NewRequest(http.MethodGet, "/api/weather?city=Osaka", nil)
+	req3.Header.Set("X-Forwarded-For", "198.51.100.77")
+	rec3 := httptest.NewRecorder()
+	r.ServeHTTP(rec3, req3)
+	if rec3.Code != http.StatusTooManyRequests {
+		t.Errorf("3rd request from same IP status = %d, want 429", rec3.Code)
 	}
 }
