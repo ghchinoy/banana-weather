@@ -6,6 +6,8 @@ import 'package:google_fonts/google_fonts.dart';
 import 'package:video_player/video_player.dart';
 import '../providers/weather_provider.dart';
 import '../providers/theme_provider.dart';
+import '../widgets/accessible_icon_button.dart';
+import '../widgets/accessible_overlay_action_button.dart';
 import '../widgets/preset_drawer.dart';
 import '../utils/download_helper.dart';
 
@@ -134,10 +136,13 @@ class _HomeScreenState extends State<HomeScreen> {
         ),
         bottom: null,
         actions: [
-          IconButton(
+          AccessibleIconButton(
             icon: Icon(
               themeProvider.isDarkMode ? Icons.light_mode : Icons.dark_mode,
             ),
+            label: themeProvider.isDarkMode
+                ? 'Switch to light theme'
+                : 'Switch to dark theme',
             onPressed: () {
               themeProvider.toggleTheme();
             },
@@ -246,15 +251,13 @@ class _HomeScreenState extends State<HomeScreen> {
                   Positioned(
                     bottom: 30,
                     right: 20,
-                    child: FloatingActionButton.small(
+                    child: AccessibleOverlayActionButton(
                       heroTag: "btn_regenerate",
+                      icon: Icons.refresh,
+                      label: 'Regenerate weather animation',
                       onPressed: () {
                         weatherProvider.fetchWeather(city: weatherProvider.city!);
                       },
-                      backgroundColor: Colors.white.withValues(alpha: 0.2),
-                      foregroundColor: Colors.white,
-                      elevation: 0,
-                      child: const Icon(Icons.refresh),
                     ),
                   ),
 
@@ -263,8 +266,10 @@ class _HomeScreenState extends State<HomeScreen> {
                   Positioned(
                     bottom: 30,
                     left: 20,
-                    child: FloatingActionButton.small(
+                    child: AccessibleOverlayActionButton(
                       heroTag: "btn_download",
+                      icon: Icons.download,
+                      label: 'Download weather video',
                       onPressed: () {
                         final city = weatherProvider.city?.replaceAll(' ', '_') ?? "banana_weather";
                         
@@ -285,10 +290,6 @@ class _HomeScreenState extends State<HomeScreen> {
                         
                         downloadFile(weatherProvider.videoUrl!, filename);
                       },
-                      backgroundColor: Colors.white.withValues(alpha: 0.2),
-                      foregroundColor: Colors.white,
-                      elevation: 0,
-                      child: const Icon(Icons.download),
                     ),
                   ),
 
@@ -313,8 +314,9 @@ class _HomeScreenState extends State<HomeScreen> {
                               textAlign: TextAlign.center,
                             ),
                           ),
-                          IconButton(
+                          AccessibleIconButton(
                             icon: Icon(Icons.close, color: colorScheme.onErrorContainer, size: 20),
+                            label: 'Dismiss error message',
                             onPressed: () {
                               weatherProvider.clearError();
                             },
