@@ -53,3 +53,10 @@ Thumbs.db
 # GitHub App credentials
 gha-creds-*.json
 backend/banana
+
+# Beads / Dolt files (added by bd init)
+.dolt/
+*.db
+.beads-credential-key
+.beads/proxieddb/
+*.gate.lock*
