@@ -222,7 +222,9 @@ class WeatherProvider with ChangeNotifier {
                   ? _base64Decoder(rawImageBase64)
                   : null;
           _city = jsonData['city'];
-          _imageBase64 = rawImageBase64 is String ? rawImageBase64 : null;
+          _imageBase64 = (rawImageBase64 is String && rawImageBase64.isNotEmpty)
+              ? rawImageBase64
+              : null;
           _imageBytes = decodedBytes;
           _imageUrl = jsonData['image_url']; // Null if missing
           
