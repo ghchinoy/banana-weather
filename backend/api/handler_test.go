@@ -1,9 +1,13 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
+	"log"
+	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -252,5 +256,144 @@ func TestSanitizeSSEField_StripsCRLF(t *testing.T) {
 	want := "London  event: injected data: payload"
 	if got != want {
 		t.Errorf("sanitizeSSEField(multiline) = %q, want %q", got, want)
+	}
+}
+
+func TestHandleGetWeather_PreventsLogInjection(t *testing.T) {
+	svc := weather.NewService(
+		&fakeMaps{resolvedCity: "Paris, France"},
+		&fakeGenAI{},
+		&fakeStorage{},
+		&fakeDB{loc: &database.Location{
+			ID:          "paris_france",
+			Name:        "Paris, France",
+			ImageURL:    "http://cached/image.png",
+			LastUpdated: time.Now(),
+		}},
+	)
+	h := &Handler{Weather: svc}
+
+	srv := httptest.NewServer(http.HandlerFunc(h.HandleGetWeather))
+	defer srv.Close()
+
+	origOut := log.Writer()
+	t.Cleanup(func() { log.SetOutput(origOut) })
+
+	tests := []struct {
+		name          string
+		query         string
+		forgedPrefix  string
+		wantLogSubstr string
+	}{
+		{
+			name:          "newline in city query",
+			query:         "/api/weather?city=Paris%0AFORGED_CITY_LOG_ENTRY",
+			forgedPrefix:  "FORGED_CITY_LOG_ENTRY",
+			wantLogSubstr: `"Paris\nFORGED_CITY_LOG_ENTRY"`,
+		},
+		{
+			name:          "newline in lat query",
+			query:         "/api/weather?lat=10%0AFORGED_LAT_LOG_ENTRY&lng=20",
+			forgedPrefix:  "FORGED_LAT_LOG_ENTRY",
+			wantLogSubstr: `"10\nFORGED_LAT_LOG_ENTRY"`,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var logBuf bytes.Buffer
+			log.SetOutput(&logBuf)
+
+			resp, err := srv.Client().Get(srv.URL + tc.query)
+			if err != nil {
+				t.Fatalf("GET %s failed: %v", tc.query, err)
+			}
+			_, _ = io.ReadAll(resp.Body)
+			resp.Body.Close()
+
+			logs := logBuf.String()
+			for _, line := range strings.Split(logs, "\n") {
+				if strings.HasPrefix(line, tc.forgedPrefix) {
+					t.Fatalf("forged log line injected: %q", line)
+				}
+			}
+			if !strings.Contains(logs, tc.wantLogSubstr) {
+				t.Errorf("logs = %q, want quoted substring %q", logs, tc.wantLogSubstr)
+			}
+		})
+	}
+}
+
+func TestHandleGetWeather_RejectsOversizedCoordinatesBeforeLogging(t *testing.T) {
+	svc := weather.NewService(
+		&fakeMaps{resolvedCity: "Paris, France"},
+		&fakeGenAI{},
+		&fakeStorage{},
+		&fakeDB{err: fmt.Errorf("not found")},
+	)
+	h := &Handler{Weather: svc}
+
+	srv := httptest.NewServer(http.HandlerFunc(h.HandleGetWeather))
+	defer srv.Close()
+
+	origOut := log.Writer()
+	t.Cleanup(func() { log.SetOutput(origOut) })
+
+	oversized := strings.Repeat("9", 500)
+	queries := []string{
+		"/api/weather?lat=" + oversized + "&lng=20",
+		"/api/weather?lat=10&lng=" + oversized,
+		"/api/weather?lat=" + oversized,
+	}
+
+	for _, query := range queries {
+		var logBuf bytes.Buffer
+		log.SetOutput(&logBuf)
+
+		resp, err := srv.Client().Get(srv.URL + query)
+		if err != nil {
+			t.Fatalf("GET failed: %v", err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+
+		if strings.Contains(logBuf.String(), oversized) {
+			t.Fatalf("oversized coordinate string was written to logs")
+		}
+
+		events := parseSSE(t, string(body))
+		errEv, ok := firstEvent(events, "error")
+		if !ok || errEv.data != "Invalid coordinates provided." {
+			t.Errorf("error event = (%v, %q), want (true, %q)", ok, errEv.data, "Invalid coordinates provided.")
+		}
+	}
+}
+
+func TestHandleGetWeather_PreservesUnicodeCityInLogs(t *testing.T) {
+	svc := weather.NewService(
+		&fakeMaps{resolvedCity: "München, Germany"},
+		&fakeGenAI{},
+		&fakeStorage{},
+		&fakeDB{loc: &database.Location{
+			ID:          "m_nchen_germany",
+			Name:        "München, Germany",
+			ImageURL:    "http://cached/image.png",
+			LastUpdated: time.Now(),
+		}},
+	)
+	h := &Handler{Weather: svc}
+
+	origOut := log.Writer()
+	t.Cleanup(func() { log.SetOutput(origOut) })
+
+	var logBuf bytes.Buffer
+	log.SetOutput(&logBuf)
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest("GET", "/api/weather?city=M%C3%BCnchen", nil)
+	h.HandleGetWeather(rec, req)
+
+	if !strings.Contains(logBuf.String(), `"München"`) {
+		t.Errorf("logs = %q, want readable Unicode city %q", logBuf.String(), `"München"`)
 	}
 }

@@ -87,13 +87,13 @@ func (s *Service) GetReverseGeocoding(ctx context.Context, lat, lng float64) (st
 		friendlyName = r[0].FormattedAddress
 	}
 
-	log.Printf("Reverse geocoding success: %s", friendlyName)
+	log.Printf("Reverse geocoding success: %q", friendlyName)
 	return friendlyName, nil
 }
 
 // GetCityLocation resolves a city query to its formatted address and coordinates.
 func (s *Service) GetCityLocation(ctx context.Context, city string) (string, float64, float64, error) {
-	log.Printf("Geocoding city: %s", city)
+	log.Printf("Geocoding city: %q", city)
 	r, err := s.client.Geocode(ctx, &maps.GeocodingRequest{
 		Address: city,
 	})
@@ -102,7 +102,7 @@ func (s *Service) GetCityLocation(ctx context.Context, city string) (string, flo
 		return "", 0, 0, err
 	}
 	if len(r) == 0 {
-		log.Printf("Geocoding found no results for: %s", city)
+		log.Printf("Geocoding found no results for: %q", city)
 		return "", 0, 0, fmt.Errorf("city not found")
 	}
 
@@ -110,7 +110,7 @@ func (s *Service) GetCityLocation(ctx context.Context, city string) (string, flo
 	lat := r[0].Geometry.Location.Lat
 	lng := r[0].Geometry.Location.Lng
 
-	log.Printf("Geocoding success: %s (Lat: %f, Lng: %f)", formattedAddress, lat, lng)
+	log.Printf("Geocoding success: %q (Lat: %f, Lng: %f)", formattedAddress, lat, lng)
 
 	return formattedAddress, lat, lng, nil
 }
