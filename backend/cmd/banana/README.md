@@ -33,6 +33,7 @@ Generate presets or create single location content (Image + Video).
 *   `--city`: City query for the prompt (e.g., `Paris`).
 *   `--style`: Prompt Style (0=Random, 1=Classic, 2=Drink).
 *   `--force`: Overwrite existing presets.
+*   `--concurrency`: Maximum number of concurrent workers for batch CSV processing (default `4`).
 *   `--dry-run`: Validate inputs and preview generation plan without calling Vertex AI or writing to GCS/Firestore.
 
 **Examples:**
