@@ -2,20 +2,31 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"log"
 	"net/http"
 	"strings"
+	"time"
 
 	"banana-weather/pkg/database"
 	"banana-weather/pkg/weather"
 )
 
+// DefaultWeatherTimeout bounds how long a single /api/weather SSE request may stay open.
+const DefaultWeatherTimeout = 3 * time.Minute
+
+// PresetsRepo defines the persistence operation needed by HandleGetPresets.
+type PresetsRepo interface {
+	GetPresets(ctx context.Context) ([]database.Location, error)
+}
+
 // Handler serves the HTTP and SSE endpoints for the Banana Weather API.
 type Handler struct {
-	DB      *database.Client
-	Weather *weather.Service
+	DB             PresetsRepo
+	Weather        *weather.Service
+	WeatherTimeout time.Duration
 }
 
 func setSecurityHeaders(w http.ResponseWriter) {
@@ -69,8 +80,15 @@ func (h *Handler) HandleGetWeather(w http.ResponseWriter, r *http.Request) {
 	latStr := r.URL.Query().Get("lat")
 	lngStr := r.URL.Query().Get("lng")
 
+	timeout := h.WeatherTimeout
+	if timeout <= 0 {
+		timeout = DefaultWeatherTimeout
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), timeout)
+	defer cancel()
+
 	// Call Service Flow
-	if err := h.Weather.GetWeatherFlow(r.Context(), city, latStr, lngStr, sendEvent); err != nil {
+	if err := h.Weather.GetWeatherFlow(ctx, city, latStr, lngStr, sendEvent); err != nil {
 		// Error is already logged and sent via SSE inside the service if needed.
 		log.Printf("Weather flow finished with error: %v", err)
 	}

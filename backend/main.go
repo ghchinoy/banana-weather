@@ -60,8 +60,9 @@ func main() {
 	weatherService := weather.NewService(mapsService, genaiService, storageService, dbService)
 
 	handler := &api.Handler{
-		DB:      dbService,
-		Weather: weatherService,
+		DB:             dbService,
+		Weather:        weatherService,
+		WeatherTimeout: cfg.WeatherHandlerTimeout,
 	}
 
 	r := chi.NewRouter()
@@ -69,10 +70,14 @@ func main() {
 	r.Use(middleware.Recoverer)
 
 	// API Routes
-	r.Route("/api", func(r chi.Router) {
-		r.Get("/weather", handler.HandleGetWeather)
-		r.Get("/presets", handler.HandleGetPresets)
+	cleanupAPI := api.MountAPIRoutes(r, handler, api.APIRouteOptions{
+		WeatherRatePerMin:    cfg.WeatherRatePerMin,
+		WeatherRateBurst:     cfg.WeatherRateBurst,
+		PresetsRatePerMin:    cfg.PresetsRatePerMin,
+		PresetsRateBurst:     cfg.PresetsRateBurst,
+		MaxConcurrentWeather: cfg.MaxConcurrentWeather,
 	})
+	defer cleanupAPI()
 
 	// Static Files (Frontend)
 	workDir, _ := os.Getwd()
