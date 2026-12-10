@@ -109,10 +109,12 @@ func runGenerate(cmd *cobra.Command, args []string) error {
 		if err := runBatchMode(ctx, csvPath, force, genaiService, storageService, dbService); err != nil {
 			return err
 		}
-	} else {
-		if err := runSingleMode(ctx, cmd, force, genaiService, storageService, dbService); err != nil {
-			return err
-		}
+		log.Println("Done.")
+		return nil
+	}
+
+	if err := runSingleMode(ctx, cmd, force, genaiService, storageService, dbService); err != nil {
+		return err
 	}
 
 	log.Println("Done.")

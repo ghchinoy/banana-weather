@@ -17,7 +17,7 @@ FROM debian:bookworm-slim
 WORKDIR /app
 
 # Install CA certificates for external API calls and create non-root user
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates \
+RUN apt-get update && apt-get upgrade -y && apt-get install -y --no-install-recommends ca-certificates \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --system --uid 10001 --no-create-home appuser
 
