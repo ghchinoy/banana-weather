@@ -10,12 +10,15 @@ setup_sa.sh
 # Ignore docs and local tooling irrelevant to production
 docs/
 .beads/
+.dolt/
+.serena/
 GEMINI.md
 README.md
 cors.json
 
 # Ignore backend build artifacts (Docker builds fresh)
 backend/server
+backend/banana
 # backend/go.sum # Keep go.sum for reproducible builds!
 
 # Frontend

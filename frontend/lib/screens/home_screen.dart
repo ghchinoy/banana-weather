@@ -1,5 +1,5 @@
-import 'dart:async'; // Added for Timer
-import 'package:flutter/material.dart';
+import 'dart:async';
+import 'package:material_ui/material_ui.dart';
 import 'package:provider/provider.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'package:video_player/video_player.dart';
@@ -16,7 +16,6 @@ class HomeScreen extends StatefulWidget {
 }
 
 class _HomeScreenState extends State<HomeScreen> {
-  final TextEditingController _controller = TextEditingController();
   VideoPlayerController? _videoController;
   String? _currentVideoUrl;
 
@@ -30,7 +29,6 @@ class _HomeScreenState extends State<HomeScreen> {
 
   @override
   void dispose() {
-    _controller.dispose();
     _disposeVideo();
     super.dispose();
   }
@@ -40,22 +38,30 @@ class _HomeScreenState extends State<HomeScreen> {
     if (!url.startsWith('http')) return;
 
     // Dispose previous controller if any
-    _disposeVideo();
+    _videoController?.dispose();
+    _videoController = null;
+    _currentVideoUrl = url;
 
     final controller = VideoPlayerController.networkUrl(Uri.parse(url));
-    
+
     try {
       await controller.initialize();
+      if (!mounted || _currentVideoUrl != url) {
+        await controller.dispose();
+        return;
+      }
       await controller.setVolume(0.0); // Mute to allow auto-play on web
       await controller.setLooping(true);
       await controller.play();
-      if (mounted) {
+      if (mounted && _currentVideoUrl == url) {
         setState(() {
           _videoController = controller;
-          _currentVideoUrl = url;
         });
+      } else {
+        await controller.dispose();
       }
     } catch (e) {
+      await controller.dispose();
       debugPrint("Video initialization failed: $e");
     }
   }
@@ -195,7 +201,7 @@ class _HomeScreenState extends State<HomeScreen> {
                     left: 20,
                     child: FloatingActionButton.small(
                       heroTag: "btn_download",
-                      onPressed: () {
+                      onPressed: () async {
                         final city = weatherProvider.city?.replaceAll(' ', '_') ?? "banana_weather";
                         
                         // Use creation date or fallback to now
@@ -203,9 +209,9 @@ class _HomeScreenState extends State<HomeScreen> {
                         final date = dt.toIso8601String().substring(0, 10); // YYYY-MM-DD
                         
                         final filename = "${city}_$date.mp4";
+                        final messenger = ScaffoldMessenger.of(context);
                         
-                        // Optional: Show a snackbar or status
-                        ScaffoldMessenger.of(context).showSnackBar(
+                        messenger.showSnackBar(
                           SnackBar(
                             content: Text("Downloading $filename..."),
                             duration: const Duration(seconds: 2),
@@ -213,7 +219,19 @@ class _HomeScreenState extends State<HomeScreen> {
                           ),
                         );
                         
-                        downloadFile(weatherProvider.videoUrl!, filename);
+                        try {
+                          await downloadFile(weatherProvider.videoUrl!, filename);
+                        } catch (_) {
+                          if (context.mounted) {
+                            messenger.showSnackBar(
+                              const SnackBar(
+                                content: Text("Failed to download video. Please try again."),
+                                duration: Duration(seconds: 3),
+                                backgroundColor: Colors.redAccent,
+                              ),
+                            );
+                          }
+                        }
                       },
                       backgroundColor: Colors.white.withValues(alpha: 0.2),
                       foregroundColor: Colors.white,
