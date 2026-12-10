@@ -138,7 +138,7 @@ We use the `bd` (Beads) tool for all issue tracking.
 *   **Build Process:** The frontend is built locally (`flutter build web`) by `deploy.sh` before deployment.
 *   **Artifacts:** `.gcloudignore` is configured to ignore the frontend *source* but explicitly include the `frontend/build/web` artifacts.
 *   **Containerization:** The `Dockerfile` copies the pre-built frontend assets into the Go server's container.
-*   **Identity:** Use a dedicated Service Account with `aiplatform.user` and `storage.objectAdmin` roles.
+*   **Identity:** Use a dedicated Service Account with `aiplatform.user`, `logging.logWriter`, database-scoped `datastore.user`, and bucket-scoped `storage.objectCreator` + `storage.objectViewer` roles (provisioned via `setup_sa.sh`).
 
 ### Troubleshooting
 *   **500 Errors:** Check backend logs via Cloud Logging.
