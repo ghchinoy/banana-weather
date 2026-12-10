@@ -499,3 +499,92 @@ func TestMountAPIRoutes_CoalescesAcrossIPsAndRateLimitsSingleIP(t *testing.T) {
 		t.Errorf("3rd request from same IP status = %d, want 429", rec3.Code)
 	}
 }
+
+type memLocationRepo struct {
+	mu          sync.Mutex
+	locs        map[string]database.Location
+	upsertCalls int
+}
+
+func (m *memLocationRepo) GetLocation(ctx context.Context, id string) (*database.Location, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	loc, ok := m.locs[id]
+	if !ok {
+		return nil, database.ErrNotFound
+	}
+	copied := loc
+	return &copied, nil
+}
+
+func (m *memLocationRepo) UpsertLocation(ctx context.Context, loc database.Location) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.upsertCalls++
+	if m.locs == nil {
+		m.locs = make(map[string]database.Location)
+	}
+	m.locs[loc.ID] = loc
+	return nil
+}
+
+func TestHandleGetWeather_StaleCuratedPreset_PreservesPreset(t *testing.T) {
+	origPreset := database.Location{
+		ID:          "singapore",
+		Name:        "Singapore (Curated)",
+		Category:    "Cities",
+		ImageURL:    "https://storage.googleapis.com/curated/singapore.png",
+		VideoURL:    "",
+		IsPreset:    true,
+		LastUpdated: time.Now().Add(-4 * time.Hour),
+	}
+	repo := &memLocationRepo{
+		locs: map[string]database.Location{
+			origPreset.ID: origPreset,
+		},
+	}
+	genai := &fakeGenAI{imageBase64: "generatedbase64", videoURI: "gs://bucket/generated.mp4"}
+	storage := &fakeStorage{publicURL: "https://storage.googleapis.com/bucket/generated.png", gsURI: "gs://bucket/generated.png"}
+	svc := weather.NewService(&fakeMaps{resolvedCity: "Singapore"}, genai, storage, repo)
+	h := &Handler{Weather: svc}
+
+	r := chi.NewRouter()
+	r.Get("/api/weather", h.HandleGetWeather)
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/api/weather?city=Singapore", nil)
+	r.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/weather?city=Singapore status = %d, want 200", rec.Code)
+	}
+
+	events := parseSSE(t, rec.Body.String())
+	result, ok := firstEvent(events, "result")
+	if !ok {
+		t.Fatalf("GET /api/weather?city=Singapore missing result event in %v", eventNames(events))
+	}
+	var resp weather.WeatherResponse
+	if err := json.Unmarshal([]byte(result.data), &resp); err != nil {
+		t.Fatalf("GET /api/weather?city=Singapore invalid result JSON: %v", err)
+	}
+	if resp.ImageURL != origPreset.ImageURL {
+		t.Errorf("GET /api/weather?city=Singapore image_url = %q, want %q", resp.ImageURL, origPreset.ImageURL)
+	}
+	if _, hasVideo := firstEvent(events, "video"); hasVideo {
+		t.Errorf("GET /api/weather?city=Singapore emitted unexpected video event for preset with empty VideoURL")
+	}
+	if genai.imageCalls != 0 || genai.videoCalls != 0 {
+		t.Errorf("GenAI called (image=%d, video=%d), want (0, 0)", genai.imageCalls, genai.videoCalls)
+	}
+	if repo.upsertCalls != 0 {
+		t.Errorf("UpsertLocation called %d times, want 0", repo.upsertCalls)
+	}
+	stored, err := repo.GetLocation(t.Context(), origPreset.ID)
+	if err != nil {
+		t.Fatalf("GetLocation(%q) = %v, want nil", origPreset.ID, err)
+	}
+	if !stored.IsPreset || stored.Category != "Cities" {
+		t.Errorf("stored preset mutated: %+v", stored)
+	}
+}

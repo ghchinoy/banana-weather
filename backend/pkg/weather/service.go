@@ -39,6 +39,12 @@ type LocationRepo interface {
 	UpsertLocation(ctx context.Context, loc database.Location) error
 }
 
+// cacheUpserter is an optional interface implemented by repositories (such as
+// *database.Client) that provide a preset-safe transactional cache upsert.
+type cacheUpserter interface {
+	UpsertCachedLocation(ctx context.Context, loc database.Location) error
+}
+
 const (
 	defaultFlightTimeout       = 5 * time.Minute
 	flightSubscriberBufferSize = 16
@@ -296,30 +302,47 @@ func (s *Service) GetWeatherFlow(ctx context.Context, cityQuery, latStr, lngStr 
 	}
 
 	// 3. Cache Check
-	cachedLoc, err := s.DB.GetLocation(ctx, locID)
-	// Cache hit if exists and fresh (< 3 hours)
-	if err == nil && cachedLoc != nil && time.Since(cachedLoc.LastUpdated) < 3*time.Hour {
-		log.Printf("Cache Hit for %q", formattedCity)
-		sendStatus("status", "Loading cached forecast...")
+	cachedLoc, lookupErr := s.DB.GetLocation(ctx, locID)
+	if lookupErr == nil && cachedLoc != nil {
+		// Curated presets are authoritative regardless of age; non-presets use a 3-hour TTL.
+		if (cachedLoc.IsPreset && cachedLoc.ImageURL != "") || (!cachedLoc.IsPreset && time.Since(cachedLoc.LastUpdated) < 3*time.Hour) {
+			if cachedLoc.IsPreset {
+				log.Printf("Preset Hit for %q", formattedCity)
+			} else {
+				log.Printf("Cache Hit for %q", formattedCity)
+			}
+			sendStatus("status", "Loading cached forecast...")
 
-		resp := WeatherResponse{
-			City:        formattedCity,
-			ImageURL:    cachedLoc.ImageURL,
-			LastUpdated: cachedLoc.LastUpdated,
-		}
-		jsonData, _ := json.Marshal(resp)
-		sendStatus("result", string(jsonData))
+			resp := WeatherResponse{
+				City:        formattedCity,
+				ImageURL:    cachedLoc.ImageURL,
+				LastUpdated: cachedLoc.LastUpdated,
+			}
+			jsonData, _ := json.Marshal(resp)
+			sendStatus("result", string(jsonData))
 
-		if cachedLoc.VideoURL != "" {
-			sendStatus("video", cachedLoc.VideoURL)
+			if cachedLoc.VideoURL != "" {
+				sendStatus("video", cachedLoc.VideoURL)
+			}
+			return nil
 		}
-		return nil
+	}
+
+	// Only persist generated media back to the cache if we know the target ID
+	// is not an admin-curated preset (never overwrite on preset hit or transient lookup error).
+	allowCacheWrite := true
+	if cachedLoc != nil && cachedLoc.IsPreset {
+		allowCacheWrite = false
+		log.Printf("Skipping cache write for curated preset %s", locID)
+	} else if lookupErr != nil && !database.IsNotFound(lookupErr) {
+		allowCacheWrite = false
+		log.Printf("Warning: skipping cache write for %s after lookup error: %v", locID, lookupErr)
 	}
 
 	// 4. Coalesce concurrent cache misses into a single shared flight per locID.
 	f, sub, replay, isLeader := s.getOrStartFlight(locID)
 	if isLeader {
-		go s.runFlight(locID, formattedCity, f)
+		go s.runFlight(locID, formattedCity, allowCacheWrite, f)
 	}
 	return s.streamFlight(ctx, f, sub, replay, sendStatus)
 }
@@ -364,7 +387,7 @@ func (s *Service) finishFlight(locID string, f *weatherFlight, err error) {
 	f.finish(err)
 }
 
-func (s *Service) runFlight(locID, formattedCity string, f *weatherFlight) {
+func (s *Service) runFlight(locID, formattedCity string, allowCacheWrite bool, f *weatherFlight) {
 	timeout := s.flightTimeout
 	if timeout <= 0 {
 		timeout = defaultFlightTimeout
@@ -382,7 +405,7 @@ func (s *Service) runFlight(locID, formattedCity string, f *weatherFlight) {
 		s.finishFlight(locID, f, flightErr)
 	}()
 
-	flightErr = s.executeGenerationPipeline(flightCtx, locID, formattedCity, f.broadcast)
+	flightErr = s.executeGenerationPipeline(flightCtx, locID, formattedCity, allowCacheWrite, f.broadcast)
 }
 
 func (s *Service) streamFlight(ctx context.Context, f *weatherFlight, sub *flightSubscriber, replay []flightEvent, sendStatus StatusCallback) error {
@@ -418,22 +441,27 @@ func (s *Service) streamFlight(ctx context.Context, f *weatherFlight, sub *fligh
 	}
 }
 
-func (s *Service) executeGenerationPipeline(ctx context.Context, locID, formattedCity string, sendStatus StatusCallback) error {
+func (s *Service) executeGenerationPipeline(ctx context.Context, locID, formattedCity string, allowCacheWrite bool, sendStatus StatusCallback) error {
 	// Double-check cache in case a preceding flight completed right before we became leader.
-	if cachedLoc, err := s.DB.GetLocation(ctx, locID); err == nil && cachedLoc != nil && time.Since(cachedLoc.LastUpdated) < 3*time.Hour {
-		log.Printf("Cache Hit for %q (flight re-check)", formattedCity)
-		sendStatus("status", "Loading cached forecast...")
-		resp := WeatherResponse{
-			City:        formattedCity,
-			ImageURL:    cachedLoc.ImageURL,
-			LastUpdated: cachedLoc.LastUpdated,
+	if cachedLoc, err := s.DB.GetLocation(ctx, locID); err == nil && cachedLoc != nil {
+		if cachedLoc.IsPreset {
+			allowCacheWrite = false
 		}
-		jsonData, _ := json.Marshal(resp)
-		sendStatus("result", string(jsonData))
-		if cachedLoc.VideoURL != "" {
-			sendStatus("video", cachedLoc.VideoURL)
+		if (cachedLoc.IsPreset && cachedLoc.ImageURL != "") || (!cachedLoc.IsPreset && time.Since(cachedLoc.LastUpdated) < 3*time.Hour) {
+			log.Printf("Cache Hit for %q (flight re-check)", formattedCity)
+			sendStatus("status", "Loading cached forecast...")
+			resp := WeatherResponse{
+				City:        formattedCity,
+				ImageURL:    cachedLoc.ImageURL,
+				LastUpdated: cachedLoc.LastUpdated,
+			}
+			jsonData, _ := json.Marshal(resp)
+			sendStatus("result", string(jsonData))
+			if cachedLoc.VideoURL != "" {
+				sendStatus("video", cachedLoc.VideoURL)
+			}
+			return nil
 		}
-		return nil
 	}
 
 	// Generate Image
@@ -484,8 +512,10 @@ func (s *Service) executeGenerationPipeline(ctx context.Context, locID, formatte
 		IsPreset:    false,
 		LastUpdated: time.Now(),
 	}
-	if err := s.DB.UpsertLocation(ctx, currentLoc); err != nil {
-		log.Printf("Warning: failed to upsert location image URL for %s: %v", locID, err)
+	if allowCacheWrite {
+		if err := s.upsertCachedLocation(ctx, currentLoc); err != nil {
+			log.Printf("Warning: failed to upsert location image URL for %s: %v", locID, err)
+		}
 	}
 
 	sendStatus("status", "Animating (Veo 3.1)... this may take a minute.")
@@ -508,9 +538,18 @@ func (s *Service) executeGenerationPipeline(ctx context.Context, locID, formatte
 
 	// Final Upsert with Video URL
 	currentLoc.VideoURL = publicVideoURL
-	if err := s.DB.UpsertLocation(ctx, currentLoc); err != nil {
-		log.Printf("Warning: failed to upsert location video URL for %s: %v", locID, err)
+	if allowCacheWrite {
+		if err := s.upsertCachedLocation(ctx, currentLoc); err != nil {
+			log.Printf("Warning: failed to upsert location video URL for %s: %v", locID, err)
+		}
 	}
 
 	return nil
+}
+
+func (s *Service) upsertCachedLocation(ctx context.Context, loc database.Location) error {
+	if cu, ok := s.DB.(cacheUpserter); ok {
+		return cu.UpsertCachedLocation(ctx, loc)
+	}
+	return s.DB.UpsertLocation(ctx, loc)
 }

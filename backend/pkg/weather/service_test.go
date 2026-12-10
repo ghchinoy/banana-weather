@@ -118,7 +118,7 @@ func TestGetWeatherFlow_CacheMiss(t *testing.T) {
 	storage := &MockStorage{PublicURL: "http://storage/image.png", GsURI: "gs://bucket/image.png"}
 
 	// DB returns error (Not Found)
-	db := &MockDB{Err: fmt.Errorf("not found")}
+	db := &MockDB{Err: database.ErrNotFound}
 
 	svc := NewService(maps, genai, storage, db)
 
@@ -315,7 +315,7 @@ func (d *concurrentDB) GetLocation(ctx context.Context, id string) (*database.Lo
 			return &copyLoc, nil
 		}
 	}
-	return nil, fmt.Errorf("not found")
+	return nil, database.ErrNotFound
 }
 
 func (d *concurrentDB) UpsertLocation(ctx context.Context, loc database.Location) error {
@@ -762,5 +762,208 @@ func TestGetWeatherFlow_SlowSubscriberDoesNotStallOthers(t *testing.T) {
 	fastMu.Unlock()
 	if _, ok := findEventData(evs, "video"); !ok {
 		t.Errorf("fast follower missing video event; got %v", evs)
+	}
+}
+
+type inMemoryLocationRepo struct {
+	mu          sync.Mutex
+	locs        map[string]database.Location
+	getErr      error
+	upsertCalls int
+}
+
+func (r *inMemoryLocationRepo) GetLocation(ctx context.Context, id string) (*database.Location, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.getErr != nil {
+		return nil, r.getErr
+	}
+	loc, ok := r.locs[id]
+	if !ok {
+		return nil, database.ErrNotFound
+	}
+	copied := loc
+	return &copied, nil
+}
+
+func (r *inMemoryLocationRepo) UpsertLocation(ctx context.Context, loc database.Location) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.upsertCalls++
+	if r.locs == nil {
+		r.locs = make(map[string]database.Location)
+	}
+	r.locs[loc.ID] = loc
+	return nil
+}
+
+type countingGenAI struct {
+	ImageBase64 string
+	VideoURI    string
+	ImageCalls  int
+	VideoCalls  int
+}
+
+func (g *countingGenAI) GenerateImage(ctx context.Context, city, extra string, mode int) (string, error) {
+	g.ImageCalls++
+	return g.ImageBase64, nil
+}
+
+func (g *countingGenAI) GenerateVideo(ctx context.Context, inputURI, prompt string) (string, error) {
+	g.VideoCalls++
+	return g.VideoURI, nil
+}
+
+func TestGetWeatherFlow_StaleCuratedPresetPreserved(t *testing.T) {
+	tests := []struct {
+		name     string
+		videoURL string
+	}{
+		{name: "without video", videoURL: ""},
+		{name: "with video", videoURL: "https://storage.googleapis.com/curated/singapore.mp4"},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			origPreset := database.Location{
+				ID:          "singapore",
+				Name:        "Singapore (Curated)",
+				Category:    "Cities",
+				ImageURL:    "https://storage.googleapis.com/curated/singapore.png",
+				VideoURL:    tc.videoURL,
+				IsPreset:    true,
+				LastUpdated: time.Now().Add(-4 * time.Hour),
+			}
+			repo := &inMemoryLocationRepo{
+				locs: map[string]database.Location{origPreset.ID: origPreset},
+			}
+			genai := &countingGenAI{ImageBase64: "generated", VideoURI: "gs://bucket/video.mp4"}
+			storage := &MockStorage{PublicURL: "https://storage.googleapis.com/bucket/img.png", GsURI: "gs://bucket/img.png"}
+			svc := NewService(&MockMapService{ResolvedCity: "Singapore"}, genai, storage, repo)
+
+			var gotResult WeatherResponse
+			var gotVideo string
+			callback := func(event, data string) {
+				switch event {
+				case "result":
+					_ = json.Unmarshal([]byte(data), &gotResult)
+				case "video":
+					gotVideo = data
+				}
+			}
+
+			if err := svc.GetWeatherFlow(t.Context(), "Singapore", "", "", callback); err != nil {
+				t.Fatalf("GetWeatherFlow(Singapore) = %v, want nil", err)
+			}
+			if gotResult.ImageURL != origPreset.ImageURL {
+				t.Errorf("result ImageURL = %q, want %q", gotResult.ImageURL, origPreset.ImageURL)
+			}
+			if gotVideo != origPreset.VideoURL {
+				t.Errorf("video event = %q, want %q", gotVideo, origPreset.VideoURL)
+			}
+			if genai.ImageCalls != 0 || genai.VideoCalls != 0 {
+				t.Errorf("GenAI called (image=%d, video=%d), want (0, 0)", genai.ImageCalls, genai.VideoCalls)
+			}
+			if repo.upsertCalls != 0 {
+				t.Errorf("UpsertLocation called %d times, want 0", repo.upsertCalls)
+			}
+			stored := repo.locs[origPreset.ID]
+			if !stored.IsPreset || stored.Category != origPreset.Category {
+				t.Errorf("curated preset mutated: %+v", stored)
+			}
+		})
+	}
+}
+
+func TestGetWeatherFlow_PresetWithoutImageDoesNotOverwrite(t *testing.T) {
+	origPreset := database.Location{
+		ID:          "singapore",
+		Name:        "Singapore (Curated)",
+		Category:    "Cities",
+		IsPreset:    true,
+		LastUpdated: time.Now().Add(-4 * time.Hour),
+	}
+	repo := &inMemoryLocationRepo{
+		locs: map[string]database.Location{origPreset.ID: origPreset},
+	}
+	genai := &countingGenAI{ImageBase64: "generated", VideoURI: "gs://bucket/video.mp4"}
+	storage := &MockStorage{PublicURL: "https://storage.googleapis.com/bucket/img.png", GsURI: "gs://bucket/img.png"}
+	svc := NewService(&MockMapService{ResolvedCity: "Singapore"}, genai, storage, repo)
+
+	if err := svc.GetWeatherFlow(t.Context(), "Singapore", "", "", func(event, data string) {}); err != nil {
+		t.Fatalf("GetWeatherFlow(Singapore) = %v, want nil", err)
+	}
+	if repo.upsertCalls != 0 {
+		t.Errorf("UpsertLocation called %d times for preset without image, want 0", repo.upsertCalls)
+	}
+	stored := repo.locs[origPreset.ID]
+	if !stored.IsPreset || stored.Category != "Cities" {
+		t.Errorf("preset metadata mutated: %+v", stored)
+	}
+}
+
+func TestGetWeatherFlow_TransientLookupErrorSkipsCacheWrite(t *testing.T) {
+	origPreset := database.Location{
+		ID:          "singapore",
+		Name:        "Singapore (Curated)",
+		Category:    "Cities",
+		ImageURL:    "https://storage.googleapis.com/curated/singapore.png",
+		IsPreset:    true,
+		LastUpdated: time.Now().Add(-4 * time.Hour),
+	}
+	repo := &inMemoryLocationRepo{
+		locs:   map[string]database.Location{origPreset.ID: origPreset},
+		getErr: errors.New("firestore temporarily unavailable"),
+	}
+	genai := &countingGenAI{ImageBase64: "generated", VideoURI: "gs://bucket/video.mp4"}
+	storage := &MockStorage{PublicURL: "https://storage.googleapis.com/bucket/img.png", GsURI: "gs://bucket/img.png"}
+	svc := NewService(&MockMapService{ResolvedCity: "Singapore"}, genai, storage, repo)
+
+	if err := svc.GetWeatherFlow(t.Context(), "Singapore", "", "", func(event, data string) {}); err != nil {
+		t.Fatalf("GetWeatherFlow(Singapore) = %v, want nil", err)
+	}
+	if repo.upsertCalls != 0 {
+		t.Errorf("UpsertLocation called %d times after transient lookup error, want 0", repo.upsertCalls)
+	}
+	stored := repo.locs[origPreset.ID]
+	if !stored.IsPreset || stored.ImageURL != origPreset.ImageURL {
+		t.Errorf("preset overwritten after transient lookup error: %+v", stored)
+	}
+}
+
+func TestGetWeatherFlow_StaleNonPresetRefreshesCache(t *testing.T) {
+	staleLoc := database.Location{
+		ID:          sanitizeID("London, UK"),
+		Name:        "London, UK",
+		ImageURL:    "https://storage.googleapis.com/bucket/old.png",
+		VideoURL:    "https://storage.googleapis.com/bucket/old.mp4",
+		IsPreset:    false,
+		LastUpdated: time.Now().Add(-4 * time.Hour),
+	}
+	repo := &inMemoryLocationRepo{
+		locs: map[string]database.Location{staleLoc.ID: staleLoc},
+	}
+	genai := &countingGenAI{ImageBase64: "freshimg", VideoURI: "gs://bucket/fresh.mp4"}
+	storage := &MockStorage{PublicURL: "https://storage.googleapis.com/bucket/fresh.png", GsURI: "gs://bucket/fresh.png"}
+	svc := NewService(&MockMapService{ResolvedCity: "London, UK"}, genai, storage, repo)
+
+	if err := svc.GetWeatherFlow(t.Context(), "London", "", "", func(event, data string) {}); err != nil {
+		t.Fatalf("GetWeatherFlow(London) = %v, want nil", err)
+	}
+	if genai.ImageCalls != 1 || genai.VideoCalls != 1 {
+		t.Errorf("GenAI called (image=%d, video=%d), want (1, 1)", genai.ImageCalls, genai.VideoCalls)
+	}
+	if repo.upsertCalls != 2 {
+		t.Errorf("UpsertLocation called %d times, want 2 (image + video)", repo.upsertCalls)
+	}
+	stored := repo.locs[staleLoc.ID]
+	if stored.IsPreset {
+		t.Errorf("stored IsPreset = true, want false")
+	}
+	if stored.ImageURL != "https://storage.googleapis.com/bucket/fresh.png" {
+		t.Errorf("stored ImageURL = %q, want fresh image URL", stored.ImageURL)
+	}
+	if stored.VideoURL != "https://storage.googleapis.com/bucket/fresh.mp4" {
+		t.Errorf("stored VideoURL = %q, want fresh video URL", stored.VideoURL)
 	}
 }

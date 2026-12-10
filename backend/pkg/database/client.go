@@ -3,6 +3,7 @@ package database
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"time"
@@ -10,7 +11,23 @@ import (
 	"cloud.google.com/go/firestore"
 	"cloud.google.com/go/firestore/apiv1/firestorepb"
 	"google.golang.org/api/iterator"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
+
+// ErrNotFound is returned when a requested location document does not exist.
+var ErrNotFound = errors.New("location not found")
+
+// ErrPresetProtected is returned when a public cache write attempts to overwrite an admin-curated preset.
+var ErrPresetProtected = errors.New("cannot overwrite admin-curated preset")
+
+// IsNotFound reports whether err represents a missing location document.
+func IsNotFound(err error) bool {
+	if err == nil {
+		return false
+	}
+	return errors.Is(err, ErrNotFound) || status.Code(err) == codes.NotFound
+}
 
 // Client wraps a Google Cloud Firestore client for the Banana Weather database.
 type Client struct {
@@ -84,6 +101,37 @@ func (c *Client) UpsertLocation(ctx context.Context, loc Location) error {
 	loc.LastUpdated = time.Now()
 	_, err := c.fs.Collection("locations").Doc(loc.ID).Set(ctx, loc)
 	return err
+}
+
+// UpsertCachedLocation creates or updates a non-preset cached location document.
+// It runs inside a Firestore transaction to ensure an existing admin-curated preset
+// (is_preset == true) is never overwritten or demoted by public weather requests.
+func (c *Client) UpsertCachedLocation(ctx context.Context, loc Location) error {
+	if loc.ID == "" {
+		return fmt.Errorf("location ID is required")
+	}
+
+	loc.IsPreset = false
+	loc.LastUpdated = time.Now()
+
+	docRef := c.fs.Collection("locations").Doc(loc.ID)
+	return c.fs.RunTransaction(ctx, func(ctx context.Context, tx *firestore.Transaction) error {
+		doc, err := tx.Get(docRef)
+		if err != nil {
+			if status.Code(err) != codes.NotFound {
+				return err
+			}
+		} else {
+			var existing Location
+			if err := doc.DataTo(&existing); err != nil {
+				return err
+			}
+			if existing.IsPreset {
+				return fmt.Errorf("%w: %s", ErrPresetProtected, loc.ID)
+			}
+		}
+		return tx.Set(docRef, loc)
+	})
 }
 
 // GetLocation retrieves a location by ID.
