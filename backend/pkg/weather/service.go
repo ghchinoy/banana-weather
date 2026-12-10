@@ -90,7 +90,10 @@ func sanitizeID(s string) string {
 	return string(result)
 }
 
-const maxCityQueryLength = 200
+const (
+	maxCityQueryLength = 200
+	maxCoordLength     = 32
+)
 
 // GetWeatherFlow orchestrates the entire weather generation process (Maps -> Cache -> AI -> Storage)
 func (s *Service) GetWeatherFlow(ctx context.Context, cityQuery, latStr, lngStr string, sendStatus StatusCallback) error {
@@ -102,8 +105,12 @@ func (s *Service) GetWeatherFlow(ctx context.Context, cityQuery, latStr, lngStr 
 		sendStatus("error", "City name is too long.")
 		return fmt.Errorf("city query exceeds max length (%d)", maxCityQueryLength)
 	}
+	if len(latStr) > maxCoordLength || len(lngStr) > maxCoordLength {
+		sendStatus("error", "Invalid coordinates provided.")
+		return fmt.Errorf("coordinates exceed max length (%d)", maxCoordLength)
+	}
 
-	log.Printf("Weather Flow Started. City: %s, Lat: %s, Lng: %s", cityQuery, latStr, lngStr)
+	log.Printf("Weather Flow Started. City: %q, Lat: %q, Lng: %q", cityQuery, latStr, lngStr)
 	sendStatus("status", "Identifying location...")
 
 	// 1. Resolve Location
@@ -137,7 +144,7 @@ func (s *Service) GetWeatherFlow(ctx context.Context, cityQuery, latStr, lngStr 
 		}
 	}
 
-	log.Printf("Resolved location to: %s", formattedCity)
+	log.Printf("Resolved location to: %q", formattedCity)
 	sendStatus("status", "Found location: "+formattedCity)
 
 	// 2. Cache Check
@@ -145,7 +152,7 @@ func (s *Service) GetWeatherFlow(ctx context.Context, cityQuery, latStr, lngStr 
 	cachedLoc, err := s.DB.GetLocation(ctx, locID)
 	// Cache hit if exists and fresh (< 3 hours)
 	if err == nil && cachedLoc != nil && time.Since(cachedLoc.LastUpdated) < 3*time.Hour {
-		log.Printf("Cache Hit for %s", formattedCity)
+		log.Printf("Cache Hit for %q", formattedCity)
 		sendStatus("status", "Loading cached forecast...")
 
 		resp := WeatherResponse{
@@ -173,7 +180,7 @@ func (s *Service) GetWeatherFlow(ctx context.Context, cityQuery, latStr, lngStr 
 		sendStatus("error", "Failed to generate image for location.")
 		return err
 	}
-	log.Printf("Successfully generated image for: %s", formattedCity)
+	log.Printf("Successfully generated image for: %q", formattedCity)
 
 	// Send Image to Frontend immediately (Base64)
 	resp := WeatherResponse{
