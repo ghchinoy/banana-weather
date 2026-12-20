@@ -149,8 +149,14 @@ func TestMountAPIRoutes_DisconnectingClientsBoundedAndOrphansCanceled(t *testing
 			t.Fatalf("timed out waiting for City%d client.Do to unwind", i)
 		}
 
-		// Wait briefly for server-side disconnect propagation and orphan cancellation.
-		time.Sleep(100 * time.Millisecond)
+		// Wait for server-side disconnect propagation and orphan cancellation.
+		deadline := time.Now().Add(2 * time.Second)
+		for genai.canceled.Load() < int32(i) || genai.current.Load() != 0 {
+			if time.Now().After(deadline) {
+				t.Fatalf("timed out waiting for City%d orphaned flight to cancel (canceled=%d, current=%d)", i, genai.canceled.Load(), genai.current.Load())
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
 	}
 
 	if peak := genai.peak.Load(); peak > maxConcurrent {
@@ -195,10 +201,24 @@ func TestMountAPIRoutes_FlightCapEnforcedEvenAfterClientDisconnects(t *testing.T
 	srv := httptest.NewServer(r)
 	defer srv.Close()
 
+	var releaseOnce sync.Once
+	release := func() {
+		releaseOnce.Do(func() { close(genai.releaseCh) })
+	}
+	defer release()
+
+	disconnectCh := make(chan struct{})
+	var disconnectOnce sync.Once
+	disconnectClients := func() {
+		disconnectOnce.Do(func() { close(disconnectCh) })
+	}
+	defer disconnectClients()
+
 	client := srv.Client()
 
-	// Start 2 flights and disconnect both HTTP clients immediately after GenerateImage starts.
-	// This frees the HTTP ConcurrencyLimit middleware slots while the 2 GenAI calls are still active.
+	// Start 2 flights and wait until both have entered GenerateImage before disconnecting the HTTP clients.
+	// This avoids racing client disconnects ahead of GenerateImage while still freeing the HTTP
+	// ConcurrencyLimit middleware slots while the 2 GenAI calls remain active.
 	var wg sync.WaitGroup
 	for i := 1; i <= 2; i++ {
 		wg.Add(1)
@@ -213,6 +233,8 @@ func TestMountAPIRoutes_FlightCapEnforcedEvenAfterClientDisconnects(t *testing.T
 			}
 			req.Header.Set("X-Forwarded-For", fmt.Sprintf("203.0.113.%d", idx))
 			resp, err := client.Do(req)
+			<-disconnectCh
+			cancel()
 			if err == nil {
 				_ = resp.Body.Close()
 			}
@@ -223,22 +245,22 @@ func TestMountAPIRoutes_FlightCapEnforcedEvenAfterClientDisconnects(t *testing.T
 		select {
 		case <-genai.startedCh:
 		case <-time.After(2 * time.Second):
-			close(genai.releaseCh)
 			t.Fatal("timed out waiting for 2 slow flights to start")
 		}
 	}
 
-	// Wait a moment for the HTTP handlers to observe disconnects if applicable,
-	// then send a 3rd distinct city. Service flight cap must reject it without starting a 3rd GenerateImage.
+	// Disconnect both HTTP clients now that both flights are active inside GenerateImage.
+	disconnectClients()
+	wg.Wait()
+
+	// Send a 3rd distinct city. Service flight cap must reject it without starting a 3rd GenerateImage.
 	resp, err := client.Get(srv.URL + "/api/weather?city=OverflowCity")
 	if err != nil {
-		close(genai.releaseCh)
 		t.Fatalf("GET OverflowCity error: %v", err)
 	}
 	bodyBytes, err := io.ReadAll(resp.Body)
 	_ = resp.Body.Close()
 	if err != nil {
-		close(genai.releaseCh)
 		t.Fatalf("ReadAll OverflowCity error: %v", err)
 	}
 
@@ -259,6 +281,5 @@ func TestMountAPIRoutes_FlightCapEnforcedEvenAfterClientDisconnects(t *testing.T
 		t.Errorf("total GenerateImage calls = %d, want %d", total, maxConcurrent)
 	}
 
-	close(genai.releaseCh)
-	wg.Wait()
+	release()
 }
