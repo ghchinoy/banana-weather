@@ -16,6 +16,10 @@ type APIRouteOptions struct {
 // MountAPIRoutes registers /api/weather and /api/presets with per-IP rate limiting
 // and concurrency protection. Call the returned cleanup function on shutdown.
 func MountAPIRoutes(r chi.Router, h *Handler, opts APIRouteOptions) func() {
+	if h != nil && h.Weather != nil && opts.MaxConcurrentWeather > 0 && h.Weather.MaxFlights() <= 0 {
+		h.Weather.SetMaxFlights(opts.MaxConcurrentWeather)
+	}
+
 	weatherLimiter := NewIPRateLimiter(RateLimitConfig{
 		RequestsPerMin: opts.WeatherRatePerMin,
 		Burst:          opts.WeatherRateBurst,

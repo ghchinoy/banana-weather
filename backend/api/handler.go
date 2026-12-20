@@ -4,6 +4,7 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -89,6 +90,10 @@ func (h *Handler) HandleGetWeather(w http.ResponseWriter, r *http.Request) {
 
 	// Call Service Flow
 	if err := h.Weather.GetWeatherFlow(ctx, city, latStr, lngStr, sendEvent); err != nil {
+		if errors.Is(err, weather.ErrTooManyFlights) {
+			log.Printf("Weather flow rejected: %v", err)
+			return
+		}
 		// Error is already logged and sent via SSE inside the service if needed.
 		log.Printf("Weather flow finished with error: %v", err)
 	}
