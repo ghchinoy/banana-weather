@@ -232,7 +232,7 @@ class _HomeScreenState extends State<HomeScreen> {
                 else
                   Positioned.fill(
                     child: Image.asset(
-                      'assets/images/placeholder_vertical.png',
+                      'assets/images/placeholder_vertical.webp',
                       fit: BoxFit.cover,
                     ),
                   ),

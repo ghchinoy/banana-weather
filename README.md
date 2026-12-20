@@ -1,6 +1,6 @@
 # Banana Weather: AI-Powered Atmospheric Art
 
-![Banana Weather Banner](frontend/assets/images/placeholder_vertical.png)
+![Banana Weather Banner](frontend/assets/images/placeholder_vertical.webp)
 
 **Banana Weather** is a GenMedia web application that visualizes the current "vibe" and atmospheric essence of a location using Generative AI. 
 
