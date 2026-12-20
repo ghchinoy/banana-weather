@@ -407,84 +407,134 @@ class _StatusPillState extends State<_StatusPill> {
   ];
 
   Timer? _statusTimer;
-  String _currentPhrase = _loadingPhrases[0];
+  int _phraseIndex = 0;
+  bool? _userPaused;
+
+  String get _currentPhrase => _loadingPhrases[_phraseIndex];
 
   bool get _isAnimating =>
       widget.statusMessage != null &&
       widget.statusMessage!.contains("Animating");
 
+  bool _isPaused(BuildContext context) =>
+      _userPaused ?? MediaQuery.disableAnimationsOf(context);
+
   @override
-  void initState() {
-    super.initState();
-    if (_isAnimating) {
-      _startCycling();
-    }
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _syncCycling(isPaused: _isPaused(context));
   }
 
   @override
   void didUpdateWidget(covariant _StatusPill oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (_isAnimating) {
-      _startCycling();
+      _syncCycling(isPaused: _isPaused(context));
     } else {
       _stopCycling();
     }
   }
 
+  void _syncCycling({required bool isPaused}) {
+    if (_isAnimating && !isPaused) {
+      _startCycling();
+    } else {
+      _pauseCycling();
+    }
+  }
+
   void _startCycling() {
     if (_statusTimer != null && _statusTimer!.isActive) return;
-    _statusTimer = Timer.periodic(const Duration(seconds: 4), (timer) {
+    _statusTimer = Timer.periodic(const Duration(seconds: 4), (_) {
       if (mounted) {
         setState(() {
-          _currentPhrase = _loadingPhrases[timer.tick % _loadingPhrases.length];
+          _phraseIndex = (_phraseIndex + 1) % _loadingPhrases.length;
         });
       }
     });
   }
 
-  void _stopCycling() {
+  void _pauseCycling() {
     _statusTimer?.cancel();
     _statusTimer = null;
-    _currentPhrase = _loadingPhrases[0];
+  }
+
+  void _stopCycling() {
+    _pauseCycling();
+    _phraseIndex = 0;
+  }
+
+  void _togglePaused(bool currentlyPaused) {
+    final nextPaused = !currentlyPaused;
+    setState(() {
+      _userPaused = nextPaused;
+      _syncCycling(isPaused: nextPaused);
+    });
   }
 
   @override
   void dispose() {
-    _stopCycling();
+    _pauseCycling();
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
+    final isPaused = _isPaused(context);
+
     return Center(
       child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+        margin: const EdgeInsets.symmetric(horizontal: 16),
+        padding: const EdgeInsets.fromLTRB(16, 0, 4, 0),
         decoration: BoxDecoration(
           color: Colors.black.withValues(alpha: 0.6),
-          borderRadius: BorderRadius.circular(20),
+          borderRadius: BorderRadius.circular(24),
           border: Border.all(color: Colors.white10),
         ),
         child: Row(
           mainAxisSize: MainAxisSize.min,
           children: [
-            const SizedBox(
+            SizedBox(
               width: 16,
               height: 16,
-              child: CircularProgressIndicator(
-                color: Colors.yellowAccent,
-                strokeWidth: 2,
-              ),
+              child: isPaused
+                  ? const Icon(
+                      Icons.pending_outlined,
+                      size: 16,
+                      color: Colors.yellowAccent,
+                    )
+                  : const CircularProgressIndicator(
+                      color: Colors.yellowAccent,
+                      strokeWidth: 2,
+                    ),
             ),
             const SizedBox(width: 10),
-            Text(
-              _isAnimating
-                  ? "Animating (Veo 3.1)... $_currentPhrase"
-                  : (widget.statusMessage ?? "Loading..."),
-              style: GoogleFonts.lato(
-                color: Colors.white,
-                fontSize: 12,
-                fontWeight: FontWeight.w500,
+            Flexible(
+              child: Text(
+                _isAnimating
+                    ? "Animating (Veo 3.1)... $_currentPhrase"
+                    : (widget.statusMessage ?? "Loading..."),
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: GoogleFonts.lato(
+                  color: Colors.white,
+                  fontSize: 12,
+                  fontWeight: FontWeight.w500,
+                ),
               ),
+            ),
+            const SizedBox(width: 4),
+            AccessibleIconButton(
+              key: const Key('btn_status_pill_pause_resume'),
+              label: isPaused
+                  ? 'Resume status updates'
+                  : 'Pause status updates',
+              icon: Icon(
+                isPaused ? Icons.play_arrow : Icons.pause,
+                color: Colors.white,
+                size: 18,
+              ),
+              onPressed: () => _togglePaused(isPaused),
             ),
           ],
         ),

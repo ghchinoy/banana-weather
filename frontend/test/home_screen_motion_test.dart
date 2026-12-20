@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'package:material_ui/material_ui.dart';
@@ -429,4 +430,351 @@ void main() {
       expect(statusRect.bottom, lessThan(buttonRect.top));
     },
   );
+
+  group('Status pill reduced-motion and pause/resume controls', () {
+    testWidgets(
+      'starts paused under reduced motion and resumes spinner and phrase cycling on tap',
+      (WidgetTester tester) async {
+        final weatherProvider = _FakeWeatherProvider();
+        weatherProvider.setStateForTest(
+          city: 'San Francisco',
+          statusMessage: 'Animating with Veo 3.1...',
+        );
+
+        await tester.pumpWidget(
+          _buildTestApp(
+            weatherProvider: weatherProvider,
+            disableAnimations: true,
+            controllerBuilder: (uri) => _FakeVideoPlayerController(uri),
+          ),
+        );
+        await tester.pump();
+
+        final toggleFinder = find.byKey(
+          const Key('btn_status_pill_pause_resume'),
+        );
+        expect(toggleFinder, findsOneWidget);
+        expect(find.byTooltip('Resume status updates'), findsOneWidget);
+        expect(
+          find.descendant(
+            of: toggleFinder,
+            matching: find.byIcon(Icons.play_arrow),
+          ),
+          findsOneWidget,
+        );
+        expect(find.byIcon(Icons.pending_outlined), findsOneWidget);
+        expect(find.byType(CircularProgressIndicator), findsNothing);
+        expect(
+          find.text('Animating (Veo 3.1)... this may take a minute...'),
+          findsOneWidget,
+        );
+
+        final toggleSize = tester.getSize(toggleFinder);
+        expect(toggleSize.width, greaterThanOrEqualTo(48.0));
+        expect(toggleSize.height, greaterThanOrEqualTo(48.0));
+
+        // Phrase must remain frozen while paused under reduced motion.
+        await tester.pump(const Duration(seconds: 12));
+        expect(
+          find.text('Animating (Veo 3.1)... this may take a minute...'),
+          findsOneWidget,
+        );
+
+        // User resumes status updates.
+        await tester.tap(toggleFinder);
+        await tester.pump();
+
+        expect(find.byTooltip('Pause status updates'), findsOneWidget);
+        expect(
+          find.descendant(
+            of: toggleFinder,
+            matching: find.byIcon(Icons.pause),
+          ),
+          findsOneWidget,
+        );
+        expect(find.byType(CircularProgressIndicator), findsOneWidget);
+        expect(find.byIcon(Icons.pending_outlined), findsNothing);
+
+        await tester.pump(const Duration(seconds: 4));
+        expect(
+          find.text(
+            'Animating (Veo 3.1)... peeling back the layers of reality...',
+          ),
+          findsOneWidget,
+        );
+
+        await tester.pumpWidget(const SizedBox.shrink());
+      },
+    );
+
+    testWidgets(
+      'pauses mid-cycle without resetting phrase and resumes from the same phrase',
+      (WidgetTester tester) async {
+        final weatherProvider = _FakeWeatherProvider();
+        weatherProvider.setStateForTest(
+          city: 'Tokyo',
+          statusMessage: 'Animating with Veo 3.1...',
+        );
+
+        await tester.pumpWidget(
+          _buildTestApp(
+            weatherProvider: weatherProvider,
+            disableAnimations: false,
+            controllerBuilder: (uri) => _FakeVideoPlayerController(uri),
+          ),
+        );
+        await tester.pump();
+
+        final toggleFinder = find.byKey(
+          const Key('btn_status_pill_pause_resume'),
+        );
+        expect(find.byType(CircularProgressIndicator), findsOneWidget);
+        expect(find.byTooltip('Pause status updates'), findsOneWidget);
+
+        // Advance two ticks (8s) -> phrase index 2.
+        await tester.pump(const Duration(seconds: 4));
+        expect(
+          find.text(
+            'Animating (Veo 3.1)... peeling back the layers of reality...',
+          ),
+          findsOneWidget,
+        );
+        await tester.pump(const Duration(seconds: 4));
+        expect(
+          find.text('Animating (Veo 3.1)... summoning the banana spirits...'),
+          findsOneWidget,
+        );
+
+        // Pause cycling.
+        await tester.tap(toggleFinder);
+        await tester.pump();
+
+        expect(find.byType(CircularProgressIndicator), findsNothing);
+        expect(find.byIcon(Icons.pending_outlined), findsOneWidget);
+        expect(find.byTooltip('Resume status updates'), findsOneWidget);
+
+        // Phrase stays on index 2 across multiple 4-second intervals.
+        await tester.pump(const Duration(seconds: 8));
+        expect(
+          find.text('Animating (Veo 3.1)... summoning the banana spirits...'),
+          findsOneWidget,
+        );
+
+        // Resume cycling: continues from phrase index 2 -> next tick is index 3.
+        await tester.tap(toggleFinder);
+        await tester.pump();
+
+        expect(find.byType(CircularProgressIndicator), findsOneWidget);
+        expect(
+          find.text('Animating (Veo 3.1)... summoning the banana spirits...'),
+          findsOneWidget,
+        );
+
+        await tester.pump(const Duration(seconds: 4));
+        expect(
+          find.text('Animating (Veo 3.1)... rendering atmospheric vibes...'),
+          findsOneWidget,
+        );
+
+        await tester.pumpWidget(const SizedBox.shrink());
+      },
+    );
+
+    testWidgets(
+      'activates pause and resume via keyboard Enter and Space keys',
+      (WidgetTester tester) async {
+        final weatherProvider = _FakeWeatherProvider();
+        weatherProvider.setStateForTest(
+          city: 'Paris',
+          statusMessage: 'Animating with Veo 3.1...',
+        );
+
+        await tester.pumpWidget(
+          _buildTestApp(
+            weatherProvider: weatherProvider,
+            disableAnimations: false,
+            controllerBuilder: (uri) => _FakeVideoPlayerController(uri),
+          ),
+        );
+        await tester.pump();
+
+        final toggleFinder = find.byKey(
+          const Key('btn_status_pill_pause_resume'),
+        );
+        final iconElement = tester.element(
+          find.descendant(of: toggleFinder, matching: find.byType(Icon)),
+        );
+        final focusNode = Focus.of(iconElement);
+        for (int i = 0; i < 10 && !focusNode.hasPrimaryFocus; i++) {
+          await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+          await tester.pump();
+        }
+        expect(focusNode.hasPrimaryFocus, isTrue);
+
+        // Press Enter to pause.
+        await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+        await tester.pump();
+
+        expect(find.byIcon(Icons.pending_outlined), findsOneWidget);
+        expect(find.byTooltip('Resume status updates'), findsOneWidget);
+
+        // Press Space to resume.
+        await tester.sendKeyEvent(LogicalKeyboardKey.space);
+        await tester.pump();
+
+        expect(find.byType(CircularProgressIndicator), findsOneWidget);
+        expect(find.byTooltip('Pause status updates'), findsOneWidget);
+
+        await tester.pumpWidget(const SizedBox.shrink());
+      },
+    );
+
+    testWidgets(
+      'responds to dynamic reduced-motion changes and resets phrase on status change while preserving user pause',
+      (WidgetTester tester) async {
+        final weatherProvider = _FakeWeatherProvider();
+        weatherProvider.setStateForTest(
+          city: 'London',
+          statusMessage: 'Animating with Veo 3.1...',
+        );
+
+        await tester.pumpWidget(
+          _buildTestApp(
+            weatherProvider: weatherProvider,
+            disableAnimations: false,
+            controllerBuilder: (uri) => _FakeVideoPlayerController(uri),
+          ),
+        );
+        await tester.pump();
+
+        // Advance one tick to phrase index 1.
+        await tester.pump(const Duration(seconds: 4));
+        expect(
+          find.text(
+            'Animating (Veo 3.1)... peeling back the layers of reality...',
+          ),
+          findsOneWidget,
+        );
+
+        // Flip system reduced motion ON while _userPaused is null.
+        await tester.pumpWidget(
+          _buildTestApp(
+            weatherProvider: weatherProvider,
+            disableAnimations: true,
+            controllerBuilder: (uri) => _FakeVideoPlayerController(uri),
+          ),
+        );
+        await tester.pump();
+
+        expect(find.byIcon(Icons.pending_outlined), findsOneWidget);
+        await tester.pump(const Duration(seconds: 8));
+        expect(
+          find.text(
+            'Animating (Veo 3.1)... peeling back the layers of reality...',
+          ),
+          findsOneWidget,
+        );
+
+        // Flip system reduced motion back OFF, then explicitly pause by user.
+        await tester.pumpWidget(
+          _buildTestApp(
+            weatherProvider: weatherProvider,
+            disableAnimations: false,
+            controllerBuilder: (uri) => _FakeVideoPlayerController(uri),
+          ),
+        );
+        await tester.pump();
+        expect(find.byType(CircularProgressIndicator), findsOneWidget);
+
+        await tester.tap(find.byKey(const Key('btn_status_pill_pause_resume')));
+        await tester.pump();
+        expect(find.byIcon(Icons.pending_outlined), findsOneWidget);
+
+        // Switch away from Animating -> resets phrase index, keeps _userPaused.
+        weatherProvider.setStateForTest(
+          city: 'London',
+          statusMessage: 'Finalizing...',
+        );
+        await tester.pump();
+        expect(find.text('Finalizing...'), findsOneWidget);
+        expect(find.byIcon(Icons.pending_outlined), findsOneWidget);
+
+        // Return to Animating -> starts at phrase 0 and remains paused.
+        weatherProvider.setStateForTest(
+          city: 'London',
+          statusMessage: 'Animating with Veo 3.1...',
+        );
+        await tester.pump();
+        expect(
+          find.text('Animating (Veo 3.1)... this may take a minute...'),
+          findsOneWidget,
+        );
+        expect(find.byIcon(Icons.pending_outlined), findsOneWidget);
+        await tester.pump(const Duration(seconds: 8));
+        expect(
+          find.text('Animating (Veo 3.1)... this may take a minute...'),
+          findsOneWidget,
+        );
+
+        await tester.pumpWidget(const SizedBox.shrink());
+      },
+    );
+
+    testWidgets(
+      'keeps status pill pause button above btn_play_pause without overflow on narrow screens',
+      (WidgetTester tester) async {
+        final weatherProvider = _FakeWeatherProvider();
+        weatherProvider.setStateForTest(
+          city: 'Seattle',
+          videoUrl: 'https://example.com/seattle.mp4',
+          statusMessage: 'Animating with Veo 3.1...',
+        );
+
+        await tester.pumpWidget(
+          MultiProvider(
+            providers: [
+              ChangeNotifierProvider<WeatherProvider>.value(
+                value: weatherProvider,
+              ),
+              ChangeNotifierProvider<ThemeProvider>(
+                create: (_) => ThemeProvider(),
+              ),
+            ],
+            child: MaterialApp(
+              home: MediaQuery(
+                data: const MediaQueryData(
+                  size: Size(360, 640),
+                  disableAnimations: true,
+                ),
+                child: HomeScreen(
+                  videoControllerBuilder: (uri) =>
+                      _FakeVideoPlayerController(uri),
+                ),
+              ),
+            ),
+          ),
+        );
+
+        await tester.pump();
+        await tester.pump();
+
+        expect(tester.takeException(), isNull);
+
+        final pillButtonFinder = find.byKey(
+          const Key('btn_status_pill_pause_resume'),
+        );
+        final videoPlayPauseFinder = find.byKey(const Key('btn_play_pause'));
+
+        expect(pillButtonFinder, findsOneWidget);
+        expect(videoPlayPauseFinder, findsOneWidget);
+
+        final pillButtonRect = tester.getRect(pillButtonFinder);
+        final videoPlayPauseRect = tester.getRect(videoPlayPauseFinder);
+
+        expect(pillButtonRect.bottom, lessThan(videoPlayPauseRect.top));
+
+        await tester.pumpWidget(const SizedBox.shrink());
+      },
+    );
+  });
 }
