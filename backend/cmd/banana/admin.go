@@ -212,26 +212,27 @@ func runRefresh(ctx context.Context, db *database.Client, id string, style int, 
 	if err != nil {
 		return fmt.Errorf("genai init failed: %w", err)
 	}
+	genaiService.SetImageCompressionQuality(int32(cfg.ImageCompressionQuality))
 	storageService, err := storage.NewService(ctx, cfg.BucketName)
 	if err != nil {
 		return fmt.Errorf("storage init failed: %w", err)
 	}
 
 	log.Printf("Generating image for %q...", loc.CityQuery)
-	imgBase64, err := genaiService.GenerateImage(ctx, loc.CityQuery, "", style)
+	imgBytes, mimeType, err := genaiService.GenerateImage(ctx, loc.CityQuery, "", style)
 	if err != nil {
 		return fmt.Errorf("image generation failed: %w", err)
 	}
 
-	imgFileName := fmt.Sprintf("refresh_%s_image_%d.png", id, time.Now().Unix())
-	gsImageURI, publicImageURL, err := storageService.UploadImage(ctx, imgBase64, imgFileName)
+	imgFileName := fmt.Sprintf("refresh_%s_image_%d%s", id, time.Now().Unix(), genai.ImageExtensionForMIME(mimeType))
+	gsImageURI, publicImageURL, err := storageService.UploadImage(ctx, imgBytes, imgFileName, mimeType)
 	if err != nil {
 		return fmt.Errorf("image upload failed: %w", err)
 	}
 	log.Printf("Image uploaded: %s", publicImageURL)
 
 	log.Printf("Generating video (Veo)...")
-	videoGsURI, err := genaiService.GenerateVideo(ctx, gsImageURI, "")
+	videoGsURI, err := genaiService.GenerateVideo(ctx, gsImageURI, mimeType, "")
 	if err != nil {
 		return fmt.Errorf("video generation failed: %w", err)
 	}

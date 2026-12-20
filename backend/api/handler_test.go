@@ -37,18 +37,23 @@ func (f *fakeMaps) GetCityLocation(ctx context.Context, city string) (string, fl
 }
 
 type fakeGenAI struct {
-	imageBase64 string
-	videoURI    string
-	err         error
-	imageCalls  int
-	videoCalls  int
+	imageBytes []byte
+	imageMIME  string
+	videoURI   string
+	err        error
+	imageCalls int
+	videoCalls int
 }
 
-func (f *fakeGenAI) GenerateImage(ctx context.Context, city, extra string, mode int) (string, error) {
+func (f *fakeGenAI) GenerateImage(ctx context.Context, city, extra string, mode int) ([]byte, string, error) {
 	f.imageCalls++
-	return f.imageBase64, f.err
+	mime := f.imageMIME
+	if mime == "" {
+		mime = "image/jpeg"
+	}
+	return f.imageBytes, mime, f.err
 }
-func (f *fakeGenAI) GenerateVideo(ctx context.Context, inputURI, prompt string) (string, error) {
+func (f *fakeGenAI) GenerateVideo(ctx context.Context, inputURI, mimeType, prompt string) (string, error) {
 	f.videoCalls++
 	return f.videoURI, f.err
 }
@@ -59,7 +64,7 @@ type fakeStorage struct {
 	err       error
 }
 
-func (f *fakeStorage) UploadImage(ctx context.Context, data, name string) (string, string, error) {
+func (f *fakeStorage) UploadImage(ctx context.Context, data []byte, name string, mimeType string) (string, string, error) {
 	return f.gsURI, f.publicURL, f.err
 }
 
@@ -137,11 +142,11 @@ func firstEvent(events []sseEvent, name string) (sseEvent, bool) {
 }
 
 func TestHandleGetWeather_CacheMiss_SSEStream(t *testing.T) {
-	genai := &fakeGenAI{imageBase64: "base64data", videoURI: "gs://bucket/video.mp4"}
+	genai := &fakeGenAI{imageBytes: []byte("raw-jpeg-bytes"), imageMIME: "image/jpeg", videoURI: "gs://bucket/video.mp4"}
 	svc := weather.NewService(
 		&fakeMaps{resolvedCity: "London, UK"},
 		genai,
-		&fakeStorage{publicURL: "http://storage/image.png", gsURI: "gs://bucket/image.png"},
+		&fakeStorage{publicURL: "https://storage.googleapis.com/bucket/image.jpg", gsURI: "gs://bucket/image.jpg"},
 		&fakeDB{err: fmt.Errorf("not found")}, // cache miss
 	)
 	h := &Handler{Weather: svc}
@@ -169,10 +174,13 @@ func TestHandleGetWeather_CacheMiss_SSEStream(t *testing.T) {
 		t.Fatalf("HandleGetWeather(city=London) event sequence = %v, want subsequence [status result video]", names)
 	}
 
-	// The result event carries a JSON WeatherResponse for the generated image.
+	// The result event carries a compact URL-only JSON WeatherResponse for the generated image.
 	result, ok := firstEvent(events, "result")
 	if !ok {
 		t.Fatalf("HandleGetWeather(city=London) missing result event in sequence %v", names)
+	}
+	if len(result.data) >= 512 {
+		t.Errorf("HandleGetWeather(city=London) result payload size = %d bytes, want < 512", len(result.data))
 	}
 	var resp weather.WeatherResponse
 	if err := json.Unmarshal([]byte(result.data), &resp); err != nil {
@@ -181,8 +189,11 @@ func TestHandleGetWeather_CacheMiss_SSEStream(t *testing.T) {
 	if resp.City != "London, UK" {
 		t.Errorf("HandleGetWeather(city=London) result city = %q, want %q", resp.City, "London, UK")
 	}
-	if resp.ImageBase64 != "base64data" {
-		t.Errorf("HandleGetWeather(city=London) result image_base64 = %q, want %q", resp.ImageBase64, "base64data")
+	if resp.ImageURL != "https://storage.googleapis.com/bucket/image.jpg" {
+		t.Errorf("HandleGetWeather(city=London) result image_url = %q, want %q", resp.ImageURL, "https://storage.googleapis.com/bucket/image.jpg")
+	}
+	if resp.ImageBase64 != "" {
+		t.Errorf("HandleGetWeather(city=London) result image_base64 = %q, want empty on GCS happy path", resp.ImageBase64)
 	}
 
 	// The video event carries the public HTTPS URL derived from the gs:// URI.
@@ -394,17 +405,17 @@ type slowGenAI struct {
 	imageCalls atomic.Int32
 }
 
-func (s *slowGenAI) GenerateImage(ctx context.Context, city, extra string, mode int) (string, error) {
+func (s *slowGenAI) GenerateImage(ctx context.Context, city, extra string, mode int) ([]byte, string, error) {
 	s.imageCalls.Add(1)
 	select {
 	case <-time.After(s.delay):
-		return "base64data", nil
+		return []byte("raw-jpeg-bytes"), "image/jpeg", nil
 	case <-ctx.Done():
-		return "", ctx.Err()
+		return nil, "", ctx.Err()
 	}
 }
 
-func (s *slowGenAI) GenerateVideo(ctx context.Context, inputURI, prompt string) (string, error) {
+func (s *slowGenAI) GenerateVideo(ctx context.Context, inputURI, mimeType, prompt string) (string, error) {
 	return "gs://bucket/video.mp4", nil
 }
 
@@ -543,7 +554,7 @@ func TestHandleGetWeather_StaleCuratedPreset_PreservesPreset(t *testing.T) {
 			origPreset.ID: origPreset,
 		},
 	}
-	genai := &fakeGenAI{imageBase64: "generatedbase64", videoURI: "gs://bucket/generated.mp4"}
+	genai := &fakeGenAI{imageBytes: []byte("generated"), imageMIME: "image/jpeg", videoURI: "gs://bucket/generated.mp4"}
 	storage := &fakeStorage{publicURL: "https://storage.googleapis.com/bucket/generated.png", gsURI: "gs://bucket/generated.png"}
 	svc := weather.NewService(&fakeMaps{resolvedCity: "Singapore"}, genai, storage, repo)
 	h := &Handler{Weather: svc}

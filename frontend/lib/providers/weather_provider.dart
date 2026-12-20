@@ -16,9 +16,8 @@ class WeatherProvider with ChangeNotifier {
         _base64Decoder = base64Decoder ?? base64Decode;
 
   String? _city;
-  String? _imageBase64;
   Uint8List? _imageBytes;
-  String? _imageUrl; // For presets
+  String? _imageUrl; // For presets and GCS-backed generated images
   bool _isLoading = false;
   String? _error;
   String? _statusMessage;
@@ -30,7 +29,6 @@ class WeatherProvider with ChangeNotifier {
   http.Client? _activeClient;
 
   String? get city => _city;
-  String? get imageBase64 => _imageBase64;
   Uint8List? get imageBytes => _imageBytes;
   String? get imageUrl => _imageUrl;
   bool get isLoading => _isLoading;
@@ -65,8 +63,7 @@ class WeatherProvider with ChangeNotifier {
     _imageUrl = p.imageUrl;
     _videoUrl = p.videoUrl;
     _lastUpdated = p.lastUpdated;
-    _imageBase64 = null; // Clear generated image
-    _imageBytes = null;
+    _imageBytes = null; // Clear fallback generated image bytes
     _isLoading = false;
     _error = null;
     _statusMessage = null;
@@ -130,7 +127,6 @@ class WeatherProvider with ChangeNotifier {
     _statusMessage = "Connecting...";
     _videoUrl = null;
     _imageUrl = null; // Clear preset image
-    _imageBase64 = null;
     _imageBytes = null;
     _isPresetLoaded = false;
     notifyListeners();
@@ -216,18 +212,22 @@ class WeatherProvider with ChangeNotifier {
       case 'result':
         try {
           final jsonData = json.decode(data);
+          final rawImageUrl = jsonData['image_url'];
+          final String? imageUrl =
+              (rawImageUrl is String && rawImageUrl.isNotEmpty)
+                  ? rawImageUrl
+                  : null;
           final rawImageBase64 = jsonData['image_base64'];
           final Uint8List? decodedBytes =
-              (rawImageBase64 is String && rawImageBase64.isNotEmpty)
+              (imageUrl == null &&
+                      rawImageBase64 is String &&
+                      rawImageBase64.isNotEmpty)
                   ? _base64Decoder(rawImageBase64)
                   : null;
           _city = jsonData['city'];
-          _imageBase64 = (rawImageBase64 is String && rawImageBase64.isNotEmpty)
-              ? rawImageBase64
-              : null;
+          _imageUrl = imageUrl;
           _imageBytes = decodedBytes;
-          _imageUrl = jsonData['image_url']; // Null if missing
-          
+
           if (jsonData['last_updated'] != null) {
             _lastUpdated = DateTime.parse(jsonData['last_updated']);
           } else {
@@ -238,7 +238,7 @@ class WeatherProvider with ChangeNotifier {
           _statusMessage = null;
           notifyListeners();
         } catch (e) {
-          _imageBase64 = null;
+          _imageUrl = null;
           _imageBytes = null;
           _error = "Failed to parse result";
           _isLoading = false;

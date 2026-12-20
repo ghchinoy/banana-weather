@@ -3,6 +3,7 @@ package weather
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -31,25 +32,44 @@ func (m *MockMapService) GetCityLocation(ctx context.Context, city string) (stri
 }
 
 type MockGenAI struct {
-	ImageBase64 string
-	VideoURI    string
-	Err         error
+	ImageBytes      []byte
+	ImageMIME       string
+	VideoURI        string
+	Err             error
+	LastVideoURI    string
+	LastVideoMIME   string
 }
 
-func (m *MockGenAI) GenerateImage(ctx context.Context, city string, extra string, mode int) (string, error) {
-	return m.ImageBase64, m.Err
+func (m *MockGenAI) GenerateImage(ctx context.Context, city string, extra string, mode int) ([]byte, string, error) {
+	mime := m.ImageMIME
+	if mime == "" {
+		mime = "image/jpeg"
+	}
+	return m.ImageBytes, mime, m.Err
 }
-func (m *MockGenAI) GenerateVideo(ctx context.Context, inputURI, prompt string) (string, error) {
+func (m *MockGenAI) GenerateVideo(ctx context.Context, inputURI, mimeType, prompt string) (string, error) {
+	m.LastVideoURI = inputURI
+	m.LastVideoMIME = mimeType
 	return m.VideoURI, m.Err
 }
 
 type MockStorage struct {
-	PublicURL string
-	GsURI     string
-	Err       error
+	PublicURL    string
+	GsURI        string
+	Err          error
+	LastData     []byte
+	LastFileName string
+	LastMIMEType string
+	OnUpload     func()
 }
 
-func (m *MockStorage) UploadImage(ctx context.Context, data, name string) (string, string, error) {
+func (m *MockStorage) UploadImage(ctx context.Context, data []byte, name string, mimeType string) (string, string, error) {
+	m.LastData = append([]byte(nil), data...)
+	m.LastFileName = name
+	m.LastMIMEType = mimeType
+	if m.OnUpload != nil {
+		m.OnUpload()
+	}
 	return m.GsURI, m.PublicURL, m.Err
 }
 
@@ -114,8 +134,8 @@ func TestGetWeatherFlow_CacheMiss(t *testing.T) {
 
 	// Setup Mocks
 	maps := &MockMapService{ResolvedCity: "London, UK"}
-	genai := &MockGenAI{ImageBase64: "base64data", VideoURI: "gs://bucket/video.mp4"}
-	storage := &MockStorage{PublicURL: "http://storage/image.png", GsURI: "gs://bucket/image.png"}
+	genai := &MockGenAI{ImageBytes: []byte("raw-jpeg-bytes"), ImageMIME: "image/jpeg", VideoURI: "gs://bucket/video.mp4"}
+	storage := &MockStorage{PublicURL: "https://storage.googleapis.com/bucket/image.jpg", GsURI: "gs://bucket/image.jpg"}
 
 	// DB returns error (Not Found)
 	db := &MockDB{Err: database.ErrNotFound}
@@ -220,11 +240,12 @@ func TestValidateLocationID(t *testing.T) {
 // -- Thread-safe mocks for flight broadcaster tests --
 
 type concurrentGenAI struct {
-	mu          sync.Mutex
-	imageBase64 string
-	videoURI    string
-	imageErr    error
-	videoErr    error
+	mu         sync.Mutex
+	imageBytes []byte
+	imageMIME  string
+	videoURI   string
+	imageErr   error
+	videoErr   error
 
 	imageDelay time.Duration
 	videoDelay time.Duration
@@ -238,7 +259,7 @@ type concurrentGenAI struct {
 	videoCalls atomic.Int32
 }
 
-func (g *concurrentGenAI) GenerateImage(ctx context.Context, city, extra string, mode int) (string, error) {
+func (g *concurrentGenAI) GenerateImage(ctx context.Context, city, extra string, mode int) ([]byte, string, error) {
 	g.imageCalls.Add(1)
 	if g.onImageStart != nil {
 		g.onImageStart()
@@ -247,22 +268,26 @@ func (g *concurrentGenAI) GenerateImage(ctx context.Context, city, extra string,
 		select {
 		case <-g.imageGate:
 		case <-ctx.Done():
-			return "", ctx.Err()
+			return nil, "", ctx.Err()
 		}
 	}
 	if g.imageDelay > 0 {
 		select {
 		case <-time.After(g.imageDelay):
 		case <-ctx.Done():
-			return "", ctx.Err()
+			return nil, "", ctx.Err()
 		}
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	return g.imageBase64, g.imageErr
+	mime := g.imageMIME
+	if mime == "" {
+		mime = "image/jpeg"
+	}
+	return g.imageBytes, mime, g.imageErr
 }
 
-func (g *concurrentGenAI) GenerateVideo(ctx context.Context, inputURI, prompt string) (string, error) {
+func (g *concurrentGenAI) GenerateVideo(ctx context.Context, inputURI, mimeType, prompt string) (string, error) {
 	g.videoCalls.Add(1)
 	if g.onVideoStart != nil {
 		g.onVideoStart()
@@ -293,7 +318,7 @@ type concurrentStorage struct {
 	uploadCalls atomic.Int32
 }
 
-func (s *concurrentStorage) UploadImage(ctx context.Context, data, name string) (string, string, error) {
+func (s *concurrentStorage) UploadImage(ctx context.Context, data []byte, name string, mimeType string) (string, string, error) {
 	s.uploadCalls.Add(1)
 	return s.gsURI, s.publicURL, s.err
 }
@@ -351,13 +376,14 @@ func TestGetWeatherFlow_ConcurrentCacheMiss_CoalescesIntoSingleFlight(t *testing
 
 	maps := &MockMapService{ResolvedCity: "London, UK"}
 	genai := &concurrentGenAI{
-		imageBase64: "shared-base64-image",
-		videoURI:    "gs://bucket/london_video.mp4",
-		imageDelay:  80 * time.Millisecond,
+		imageBytes: []byte("shared-jpeg-image"),
+		imageMIME:  "image/jpeg",
+		videoURI:   "gs://bucket/london_video.mp4",
+		imageDelay: 80 * time.Millisecond,
 	}
 	storage := &concurrentStorage{
-		gsURI:     "gs://bucket/london_image.png",
-		publicURL: "https://storage.googleapis.com/bucket/london_image.png",
+		gsURI:     "gs://bucket/london_image.jpg",
+		publicURL: "https://storage.googleapis.com/bucket/london_image.jpg",
 	}
 	db := &concurrentDB{}
 	svc := NewService(maps, genai, storage, db)
@@ -411,7 +437,7 @@ func TestGetWeatherFlow_ConcurrentCacheMiss_CoalescesIntoSingleFlight(t *testing
 		if err := json.Unmarshal([]byte(resData), &resp); err != nil {
 			t.Fatalf("caller %d invalid result JSON: %v", i, err)
 		}
-		if resp.City != "London, UK" || resp.ImageBase64 != "shared-base64-image" {
+		if resp.City != "London, UK" || resp.ImageURL != "https://storage.googleapis.com/bucket/london_image.jpg" || resp.ImageBase64 != "" {
 			t.Errorf("caller %d unexpected result payload: %+v", i, resp)
 		}
 		if i == 0 {
@@ -444,8 +470,9 @@ func TestGetWeatherFlow_FirstCallerCancelDoesNotInterruptFollower(t *testing.T) 
 
 	maps := &MockMapService{ResolvedCity: "San Francisco, CA, USA"}
 	genai := &concurrentGenAI{
-		imageBase64: "sf-image",
-		videoURI:    "gs://bucket/sf_video.mp4",
+		imageBytes: []byte("sf-image"),
+		imageMIME:  "image/jpeg",
+		videoURI:   "gs://bucket/sf_video.mp4",
 		onImageStart: func() {
 			startOnce.Do(func() { close(imageStarted) })
 		},
@@ -539,8 +566,9 @@ func TestGetWeatherFlow_LateFollowerReplaysResultAndReceivesVideo(t *testing.T) 
 
 	maps := &MockMapService{ResolvedCity: "Tokyo, Japan"}
 	genai := &concurrentGenAI{
-		imageBase64: "tokyo-image",
-		videoURI:    "gs://bucket/tokyo_video.mp4",
+		imageBytes: []byte("tokyo-image"),
+		imageMIME:  "image/jpeg",
+		videoURI:   "gs://bucket/tokyo_video.mp4",
 		onVideoStart: func() {
 			videoStartOnce.Do(func() { close(videoStarted) })
 		},
@@ -672,7 +700,7 @@ func TestGetWeatherFlow_FailedGenerateImageBroadcastsErrorAndClearsFlight(t *tes
 
 	genai.mu.Lock()
 	genai.imageErr = nil
-	genai.imageBase64 = "berlin-retry-image"
+	genai.imageBytes = []byte("berlin-retry-image")
 	genai.videoURI = "gs://bucket/berlin_video.mp4"
 	genai.imageDelay = 0
 	genai.mu.Unlock()
@@ -701,8 +729,9 @@ func TestGetWeatherFlow_SlowSubscriberDoesNotStallOthers(t *testing.T) {
 
 	maps := &MockMapService{ResolvedCity: "Madrid, Spain"}
 	genai := &concurrentGenAI{
-		imageBase64: "madrid-image",
-		videoURI:    "gs://bucket/madrid_video.mp4",
+		imageBytes: []byte("madrid-image"),
+		imageMIME:  "image/jpeg",
+		videoURI:   "gs://bucket/madrid_video.mp4",
 		onImageStart: func() {
 			startOnce.Do(func() { close(imageStarted) })
 		},
@@ -798,18 +827,23 @@ func (r *inMemoryLocationRepo) UpsertLocation(ctx context.Context, loc database.
 }
 
 type countingGenAI struct {
-	ImageBase64 string
-	VideoURI    string
-	ImageCalls  int
-	VideoCalls  int
+	ImageBytes []byte
+	ImageMIME  string
+	VideoURI   string
+	ImageCalls int
+	VideoCalls int
 }
 
-func (g *countingGenAI) GenerateImage(ctx context.Context, city, extra string, mode int) (string, error) {
+func (g *countingGenAI) GenerateImage(ctx context.Context, city, extra string, mode int) ([]byte, string, error) {
 	g.ImageCalls++
-	return g.ImageBase64, nil
+	mime := g.ImageMIME
+	if mime == "" {
+		mime = "image/jpeg"
+	}
+	return g.ImageBytes, mime, nil
 }
 
-func (g *countingGenAI) GenerateVideo(ctx context.Context, inputURI, prompt string) (string, error) {
+func (g *countingGenAI) GenerateVideo(ctx context.Context, inputURI, mimeType, prompt string) (string, error) {
 	g.VideoCalls++
 	return g.VideoURI, nil
 }
@@ -837,7 +871,7 @@ func TestGetWeatherFlow_StaleCuratedPresetPreserved(t *testing.T) {
 			repo := &inMemoryLocationRepo{
 				locs: map[string]database.Location{origPreset.ID: origPreset},
 			}
-			genai := &countingGenAI{ImageBase64: "generated", VideoURI: "gs://bucket/video.mp4"}
+			genai := &countingGenAI{ImageBytes: []byte("generated"), VideoURI: "gs://bucket/video.mp4"}
 			storage := &MockStorage{PublicURL: "https://storage.googleapis.com/bucket/img.png", GsURI: "gs://bucket/img.png"}
 			svc := NewService(&MockMapService{ResolvedCity: "Singapore"}, genai, storage, repo)
 
@@ -886,7 +920,7 @@ func TestGetWeatherFlow_PresetWithoutImageDoesNotOverwrite(t *testing.T) {
 	repo := &inMemoryLocationRepo{
 		locs: map[string]database.Location{origPreset.ID: origPreset},
 	}
-	genai := &countingGenAI{ImageBase64: "generated", VideoURI: "gs://bucket/video.mp4"}
+	genai := &countingGenAI{ImageBytes: []byte("generated"), VideoURI: "gs://bucket/video.mp4"}
 	storage := &MockStorage{PublicURL: "https://storage.googleapis.com/bucket/img.png", GsURI: "gs://bucket/img.png"}
 	svc := NewService(&MockMapService{ResolvedCity: "Singapore"}, genai, storage, repo)
 
@@ -915,7 +949,7 @@ func TestGetWeatherFlow_TransientLookupErrorSkipsCacheWrite(t *testing.T) {
 		locs:   map[string]database.Location{origPreset.ID: origPreset},
 		getErr: errors.New("firestore temporarily unavailable"),
 	}
-	genai := &countingGenAI{ImageBase64: "generated", VideoURI: "gs://bucket/video.mp4"}
+	genai := &countingGenAI{ImageBytes: []byte("generated"), VideoURI: "gs://bucket/video.mp4"}
 	storage := &MockStorage{PublicURL: "https://storage.googleapis.com/bucket/img.png", GsURI: "gs://bucket/img.png"}
 	svc := NewService(&MockMapService{ResolvedCity: "Singapore"}, genai, storage, repo)
 
@@ -943,7 +977,7 @@ func TestGetWeatherFlow_StaleNonPresetRefreshesCache(t *testing.T) {
 	repo := &inMemoryLocationRepo{
 		locs: map[string]database.Location{staleLoc.ID: staleLoc},
 	}
-	genai := &countingGenAI{ImageBase64: "freshimg", VideoURI: "gs://bucket/fresh.mp4"}
+	genai := &countingGenAI{ImageBytes: []byte("freshimg"), VideoURI: "gs://bucket/fresh.mp4"}
 	storage := &MockStorage{PublicURL: "https://storage.googleapis.com/bucket/fresh.png", GsURI: "gs://bucket/fresh.png"}
 	svc := NewService(&MockMapService{ResolvedCity: "London, UK"}, genai, storage, repo)
 
@@ -965,5 +999,192 @@ func TestGetWeatherFlow_StaleNonPresetRefreshesCache(t *testing.T) {
 	}
 	if stored.VideoURL != "https://storage.googleapis.com/bucket/fresh.mp4" {
 		t.Errorf("stored VideoURL = %q, want fresh video URL", stored.VideoURL)
+	}
+}
+
+func TestExecuteGenerationPipeline_GCSFirstOrderAndCompactFlightPayload(t *testing.T) {
+	rawJPEG := bytes.Repeat([]byte{0xFF, 0xD8, 0xFF, 0xE0}, 1024) // 4KB raw image
+	var stepOrder []string
+	videoStarted := make(chan struct{})
+	videoGate := make(chan struct{})
+
+	maps := &MockMapService{ResolvedCity: "Kyoto, Japan"}
+	var gotVideoMIME string
+	var gotVideoURI string
+	genaiMock := &recordingGenAI{
+		imageBytes: rawJPEG,
+		imageMIME:  "image/jpeg",
+		videoURI:   "gs://bucket/kyoto.mp4",
+		onVideo: func(uri, mime string) {
+			gotVideoURI = uri
+			gotVideoMIME = mime
+			close(videoStarted)
+			<-videoGate
+		},
+	}
+	storageMock := &MockStorage{
+		GsURI:     "gs://bucket/kyoto.jpg",
+		PublicURL: "https://storage.googleapis.com/bucket/kyoto.jpg",
+		OnUpload: func() {
+			stepOrder = append(stepOrder, "upload")
+		},
+	}
+	db := &MockDB{Err: database.ErrNotFound}
+	svc := NewService(maps, genaiMock, storageMock, db)
+
+	var resultJSON string
+	done := make(chan error, 1)
+	go func() {
+		done <- svc.GetWeatherFlow(t.Context(), "Kyoto", "", "", func(event, data string) {
+			if event == "result" {
+				stepOrder = append(stepOrder, "result")
+				resultJSON = data
+			}
+		})
+	}()
+
+	<-videoStarted
+
+	// Inspect active weatherFlight.resultPayload while Veo is in-flight.
+	svc.mu.Lock()
+	flight := svc.flights[sanitizeID("Kyoto, Japan")]
+	svc.mu.Unlock()
+	if flight == nil {
+		t.Fatal("expected active weatherFlight during Veo generation")
+	}
+	flight.mu.Lock()
+	storedPayload := flight.resultPayload
+	flight.mu.Unlock()
+
+	if len(storedPayload) == 0 || len(storedPayload) >= 512 {
+		t.Errorf("weatherFlight.resultPayload len = %d, want 1..511 bytes (payload=%q)", len(storedPayload), storedPayload)
+	}
+
+	close(videoGate)
+	if err := <-done; err != nil {
+		t.Fatalf("GetWeatherFlow(Kyoto) = %v, want nil", err)
+	}
+
+	if len(stepOrder) != 2 || stepOrder[0] != "upload" || stepOrder[1] != "result" {
+		t.Errorf("step order = %v, want [upload result]", stepOrder)
+	}
+	if !bytes.Equal(storageMock.LastData, rawJPEG) {
+		t.Errorf("UploadImage received %d bytes, want exact raw JPEG bytes (%d)", len(storageMock.LastData), len(rawJPEG))
+	}
+	if storageMock.LastMIMEType != "image/jpeg" {
+		t.Errorf("UploadImage mimeType = %q, want image/jpeg", storageMock.LastMIMEType)
+	}
+	if !strings.HasSuffix(storageMock.LastFileName, ".jpg") {
+		t.Errorf("UploadImage fileName = %q, want .jpg suffix", storageMock.LastFileName)
+	}
+	if gotVideoURI != "gs://bucket/kyoto.jpg" || gotVideoMIME != "image/jpeg" {
+		t.Errorf("GenerateVideo called with (%q, %q), want (%q, %q)", gotVideoURI, gotVideoMIME, "gs://bucket/kyoto.jpg", "image/jpeg")
+	}
+
+	var resp WeatherResponse
+	if err := json.Unmarshal([]byte(resultJSON), &resp); err != nil {
+		t.Fatalf("unmarshal result JSON: %v", err)
+	}
+	if resp.ImageURL != "https://storage.googleapis.com/bucket/kyoto.jpg" {
+		t.Errorf("result ImageURL = %q, want https://storage.googleapis.com/bucket/kyoto.jpg", resp.ImageURL)
+	}
+	if resp.ImageBase64 != "" {
+		t.Errorf("result ImageBase64 = %q, want empty", resp.ImageBase64)
+	}
+}
+
+type recordingGenAI struct {
+	imageBytes []byte
+	imageMIME  string
+	videoURI   string
+	onVideo    func(uri, mime string)
+}
+
+func (r *recordingGenAI) GenerateImage(ctx context.Context, city, extra string, mode int) ([]byte, string, error) {
+	return r.imageBytes, r.imageMIME, nil
+}
+
+func (r *recordingGenAI) GenerateVideo(ctx context.Context, inputURI, mimeType, prompt string) (string, error) {
+	if r.onVideo != nil {
+		r.onVideo(inputURI, mimeType)
+	}
+	return r.videoURI, nil
+}
+
+func TestExecuteGenerationPipeline_FallbackToBase64WhenStorageNil(t *testing.T) {
+	rawImg := []byte("fallback-raw-image-bytes")
+	maps := &MockMapService{ResolvedCity: "Oslo, Norway"}
+	genaiMock := &MockGenAI{ImageBytes: rawImg, ImageMIME: "image/jpeg", VideoURI: "gs://bucket/oslo.mp4"}
+	db := &MockDB{Err: database.ErrNotFound}
+
+	svc := NewService(maps, genaiMock, nil, db)
+
+	var resultJSON string
+	var gotVideo bool
+	err := svc.GetWeatherFlow(t.Context(), "Oslo", "", "", func(event, data string) {
+		switch event {
+		case "result":
+			resultJSON = data
+		case "video":
+			gotVideo = true
+		}
+	})
+	if err != nil {
+		t.Fatalf("GetWeatherFlow(Oslo) = %v, want nil", err)
+	}
+	if gotVideo {
+		t.Errorf("unexpected video event when storage is nil")
+	}
+	var resp WeatherResponse
+	if err := json.Unmarshal([]byte(resultJSON), &resp); err != nil {
+		t.Fatalf("unmarshal result JSON: %v", err)
+	}
+	if resp.ImageURL != "" {
+		t.Errorf("result ImageURL = %q, want empty when storage is nil", resp.ImageURL)
+	}
+	wantB64 := base64.StdEncoding.EncodeToString(rawImg)
+	if resp.ImageBase64 != wantB64 {
+		t.Errorf("result ImageBase64 = %q, want %q", resp.ImageBase64, wantB64)
+	}
+}
+
+func TestExecuteGenerationPipeline_FallbackToBase64WhenUploadFails(t *testing.T) {
+	rawImg := []byte("upload-failed-raw-image")
+	maps := &MockMapService{ResolvedCity: "Zurich, Switzerland"}
+	genaiMock := &MockGenAI{ImageBytes: rawImg, ImageMIME: "image/png", VideoURI: "gs://bucket/zurich.mp4"}
+	storageMock := &MockStorage{Err: errors.New("gcs unavailable")}
+	db := &MockDB{Err: database.ErrNotFound}
+
+	svc := NewService(maps, genaiMock, storageMock, db)
+
+	var resultJSON string
+	var gotVideo bool
+	err := svc.GetWeatherFlow(t.Context(), "Zurich", "", "", func(event, data string) {
+		switch event {
+		case "result":
+			resultJSON = data
+		case "video":
+			gotVideo = true
+		}
+	})
+	if err != nil {
+		t.Fatalf("GetWeatherFlow(Zurich) = %v, want nil", err)
+	}
+	if gotVideo {
+		t.Errorf("unexpected video event when upload fails")
+	}
+	if !strings.HasSuffix(storageMock.LastFileName, ".png") {
+		t.Errorf("UploadImage fileName = %q, want .png suffix for image/png", storageMock.LastFileName)
+	}
+	var resp WeatherResponse
+	if err := json.Unmarshal([]byte(resultJSON), &resp); err != nil {
+		t.Fatalf("unmarshal result JSON: %v", err)
+	}
+	if resp.ImageURL != "" {
+		t.Errorf("result ImageURL = %q, want empty when upload fails", resp.ImageURL)
+	}
+	wantB64 := base64.StdEncoding.EncodeToString(rawImg)
+	if resp.ImageBase64 != wantB64 {
+		t.Errorf("result ImageBase64 = %q, want %q", resp.ImageBase64, wantB64)
 	}
 }

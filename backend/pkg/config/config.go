@@ -23,9 +23,10 @@ type Config struct {
 	DatabaseID            string
 	GoogleMapsKey         string
 	Port                  string
-	GeminiImageModel      string
-	VeoVideoModel         string
-	WeatherRatePerMin     float64
+	GeminiImageModel        string
+	VeoVideoModel           string
+	ImageCompressionQuality int
+	WeatherRatePerMin       float64
 	WeatherRateBurst      int
 	PresetsRatePerMin     float64
 	PresetsRateBurst      int
@@ -35,9 +36,10 @@ type Config struct {
 
 // DefaultModelIDs defines the default Vertex AI model identifiers and API limits.
 const (
-	DefaultImageModel            = "gemini-nano-banana-2.1"
-	DefaultVideoModel            = "veo-3.1-lite-generate-001"
-	DefaultWeatherRatePerMin     = 6.0
+	DefaultImageModel              = "gemini-nano-banana-2.1"
+	DefaultVideoModel              = "veo-3.1-lite-generate-001"
+	DefaultImageCompressionQuality = 85
+	DefaultWeatherRatePerMin       = 6.0
 	DefaultWeatherRateBurst      = 5
 	DefaultPresetsRatePerMin     = 60.0
 	DefaultPresetsRateBurst      = 20
@@ -64,9 +66,10 @@ func Load() (*Config, error) {
 		DatabaseID:       getEnvOr("FIRESTORE_DATABASE", "(default)"),
 		GoogleMapsKey:    os.Getenv("GOOGLE_MAPS_API_KEY"),
 		Port:                  getEnvOr("PORT", "8080"),
-		GeminiImageModel:      getEnvOr("GEMINI_IMAGE", DefaultImageModel),
-		VeoVideoModel:         getEnvOr("VEO_MODEL", DefaultVideoModel),
-		WeatherRatePerMin:     getEnvFloatOr("WEATHER_RATE_LIMIT_PER_MIN", DefaultWeatherRatePerMin),
+		GeminiImageModel:        getEnvOr("GEMINI_IMAGE", DefaultImageModel),
+		VeoVideoModel:           getEnvOr("VEO_MODEL", DefaultVideoModel),
+		ImageCompressionQuality: getEnvIntInRangeOr("IMAGE_COMPRESSION_QUALITY", DefaultImageCompressionQuality, 1, 100),
+		WeatherRatePerMin:       getEnvFloatOr("WEATHER_RATE_LIMIT_PER_MIN", DefaultWeatherRatePerMin),
 		WeatherRateBurst:      getEnvIntOr("WEATHER_RATE_LIMIT_BURST", DefaultWeatherRateBurst),
 		PresetsRatePerMin:     getEnvFloatOr("PRESETS_RATE_LIMIT_PER_MIN", DefaultPresetsRatePerMin),
 		PresetsRateBurst:      getEnvIntOr("PRESETS_RATE_LIMIT_BURST", DefaultPresetsRateBurst),
@@ -111,6 +114,18 @@ func getEnvIntOr(key string, defaultVal int) int {
 	}
 	n, err := strconv.Atoi(v)
 	if err != nil || n <= 0 {
+		return defaultVal
+	}
+	return n
+}
+
+func getEnvIntInRangeOr(key string, defaultVal, minVal, maxVal int) int {
+	v := os.Getenv(key)
+	if v == "" {
+		return defaultVal
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n < minVal || n > maxVal {
 		return defaultVal
 	}
 	return n

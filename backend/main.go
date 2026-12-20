@@ -42,6 +42,7 @@ func main() {
 	if err != nil {
 		log.Fatalf("FATAL: GenAI service failed to initialize. Error: %v", err)
 	}
+	genaiService.SetImageCompressionQuality(int32(cfg.ImageCompressionQuality))
 
 	// Storage Service
 	storageService, err := storage.NewService(context.Background(), cfg.BucketName)

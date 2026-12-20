@@ -73,7 +73,7 @@ void main() {
       expect(requestedUri?.path, '/api/weather');
       expect(requestedUri?.queryParameters['city'], 'Tokyo');
       expect(provider.city, 'Tokyo, Japan');
-      expect(provider.imageBase64, sampleBase64);
+      expect(provider.imageUrl, isNull);
       expect(provider.imageBytes, sampleBytes);
       expect(provider.videoUrl, 'https://storage.googleapis.com/bucket/tokyo.mp4');
       expect(provider.isLoading, isFalse);
@@ -136,7 +136,6 @@ void main() {
       expect(provider.city, 'Arrakis');
       expect(provider.imageUrl, 'https://example.com/arrakis.png');
       expect(provider.videoUrl, 'https://example.com/arrakis.mp4');
-      expect(provider.imageBase64, isNull);
       expect(provider.imageBytes, isNull);
       expect(provider.isPresetLoaded, isTrue);
       expect(provider.isLoading, isFalse);
@@ -269,8 +268,73 @@ void main() {
 
       expect(decodeCalls, 0);
       expect(provider.error, isNull);
-      expect(provider.imageBase64, isNull);
+      expect(provider.imageUrl, isNull);
       expect(provider.imageBytes, isNull);
+
+      await controller.close();
+      provider.dispose();
+    });
+
+    test('prefers image_url without calling base64Decoder even if image_base64 is present',
+        () async {
+      int decodeCalls = 0;
+      final controller = StreamController<List<int>>();
+
+      final provider = WeatherProvider(
+        clientFactory: () => _sseMockClient(controller),
+        base64Decoder: (input) {
+          decodeCalls++;
+          return base64Decode(input);
+        },
+      );
+
+      await provider.fetchWeather(city: 'Tokyo');
+
+      final resultPayload = json.encode({
+        'city': 'Tokyo, Japan',
+        'image_url': 'https://storage.googleapis.com/bucket/image_123.jpg',
+        'image_base64': _validPngBase64,
+        'last_updated': '2026-12-09T18:00:00Z',
+      });
+      controller.add(utf8.encode('event: result\ndata: $resultPayload\n\n'));
+      await Future<void>.delayed(Duration.zero);
+
+      expect(decodeCalls, 0);
+      expect(provider.error, isNull);
+      expect(provider.isLoading, isFalse);
+      expect(provider.imageUrl, 'https://storage.googleapis.com/bucket/image_123.jpg');
+      expect(provider.imageBytes, isNull);
+
+      await controller.close();
+      provider.dispose();
+    });
+
+    test('decodes image_base64 when image_url is empty string', () async {
+      int decodeCalls = 0;
+      final controller = StreamController<List<int>>();
+
+      final provider = WeatherProvider(
+        clientFactory: () => _sseMockClient(controller),
+        base64Decoder: (input) {
+          decodeCalls++;
+          return base64Decode(input);
+        },
+      );
+
+      await provider.fetchWeather(city: 'London');
+
+      final resultPayload = json.encode({
+        'city': 'London, UK',
+        'image_url': '',
+        'image_base64': _validPngBase64,
+      });
+      controller.add(utf8.encode('event: result\ndata: $resultPayload\n\n'));
+      await Future<void>.delayed(Duration.zero);
+
+      expect(decodeCalls, 1);
+      expect(provider.error, isNull);
+      expect(provider.imageUrl, isNull);
+      expect(provider.imageBytes, equals(base64Decode(_validPngBase64)));
 
       await controller.close();
       provider.dispose();

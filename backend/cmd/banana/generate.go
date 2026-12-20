@@ -95,6 +95,7 @@ func runGenerate(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return fmt.Errorf("failed to init GenAI: %w", err)
 	}
+	genaiService.SetImageCompressionQuality(int32(cfg.ImageCompressionQuality))
 	storageService, err := storage.NewService(ctx, cfg.BucketName)
 	if err != nil {
 		return fmt.Errorf("failed to init Storage: %w", err)
@@ -267,14 +268,14 @@ func runSingleMode(ctx context.Context, cmd *cobra.Command, force bool, gs *gena
 func processPreset(ctx context.Context, gs *genai.Service, ss *storage.Service, id, city, promptCtx string, style int) (string, string, error) {
 	// 1. Generate Image
 	log.Printf("Generating image for %q (style: %d)...", city, style)
-	imgBase64, err := gs.GenerateImage(ctx, city, promptCtx, style)
+	imgBytes, mimeType, err := gs.GenerateImage(ctx, city, promptCtx, style)
 	if err != nil {
 		return "", "", fmt.Errorf("image gen failed: %w", err)
 	}
 
 	// 2. Upload Image
-	imgFileName := fmt.Sprintf("preset_%s_image_%d.png", id, time.Now().Unix())
-	gsImageURI, publicImageURL, err := ss.UploadImage(ctx, imgBase64, imgFileName)
+	imgFileName := fmt.Sprintf("preset_%s_image_%d%s", id, time.Now().Unix(), genai.ImageExtensionForMIME(mimeType))
+	gsImageURI, publicImageURL, err := ss.UploadImage(ctx, imgBytes, imgFileName, mimeType)
 	if err != nil {
 		return "", "", fmt.Errorf("image upload failed: %w", err)
 	}
@@ -282,7 +283,7 @@ func processPreset(ctx context.Context, gs *genai.Service, ss *storage.Service, 
 
 	// 3. Generate Video
 	log.Printf("Generating video (Veo)...")
-	videoGsURI, err := gs.GenerateVideo(ctx, gsImageURI, "")
+	videoGsURI, err := gs.GenerateVideo(ctx, gsImageURI, mimeType, "")
 	if err != nil {
 		return "", "", fmt.Errorf("video gen failed: %w", err)
 	}
