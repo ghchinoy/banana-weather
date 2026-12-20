@@ -24,7 +24,7 @@ type MapService interface {
 
 // GenAIService defines the image and video generation operations required by the weather orchestrator.
 type GenAIService interface {
-	GenerateImage(ctx context.Context, city string, extraContext string, promptMode int) (string, error)
+	GenerateImage(ctx context.Context, city string, extraContext string, promptMode int) (string, string, error)
 	GenerateVideo(ctx context.Context, inputImageURI string, prompt string) (string, error)
 }
 
@@ -207,6 +207,7 @@ type WeatherResponse struct {
 	City        string    `json:"city"`
 	ImageBase64 string    `json:"image_base64,omitempty"`
 	ImageURL    string    `json:"image_url,omitempty"`
+	AltText     string    `json:"alt_text,omitempty"`
 	LastUpdated time.Time `json:"last_updated"`
 }
 
@@ -316,6 +317,7 @@ func (s *Service) GetWeatherFlow(ctx context.Context, cityQuery, latStr, lngStr 
 			resp := WeatherResponse{
 				City:        formattedCity,
 				ImageURL:    cachedLoc.ImageURL,
+				AltText:     cachedLoc.AltText,
 				LastUpdated: cachedLoc.LastUpdated,
 			}
 			jsonData, _ := json.Marshal(resp)
@@ -453,6 +455,7 @@ func (s *Service) executeGenerationPipeline(ctx context.Context, locID, formatte
 			resp := WeatherResponse{
 				City:        formattedCity,
 				ImageURL:    cachedLoc.ImageURL,
+				AltText:     cachedLoc.AltText,
 				LastUpdated: cachedLoc.LastUpdated,
 			}
 			jsonData, _ := json.Marshal(resp)
@@ -469,7 +472,7 @@ func (s *Service) executeGenerationPipeline(ctx context.Context, locID, formatte
 
 	// Use formattedCity to ensure the AI gets the full context
 	// Defaulting to Random prompt style (0) for standard web flow
-	imgBase64, err := s.GenAI.GenerateImage(ctx, formattedCity, "", 0)
+	imgBase64, altText, err := s.GenAI.GenerateImage(ctx, formattedCity, "", 0)
 	if err != nil {
 		log.Printf("Error generating image for %q: %v", formattedCity, err)
 		sendStatus("error", "Failed to generate image for location.")
@@ -481,6 +484,7 @@ func (s *Service) executeGenerationPipeline(ctx context.Context, locID, formatte
 	resp := WeatherResponse{
 		City:        formattedCity,
 		ImageBase64: imgBase64,
+		AltText:     altText,
 		LastUpdated: time.Now(),
 	}
 	jsonData, _ := json.Marshal(resp)
@@ -509,6 +513,7 @@ func (s *Service) executeGenerationPipeline(ctx context.Context, locID, formatte
 		Name:        formattedCity,
 		CityQuery:   formattedCity,
 		ImageURL:    publicImageURL,
+		AltText:     altText,
 		IsPreset:    false,
 		LastUpdated: time.Now(),
 	}

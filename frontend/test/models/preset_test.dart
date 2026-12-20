@@ -33,6 +33,27 @@ void main() {
 
       expect(preset.category, isNull);
       expect(preset.lastUpdated, isNull);
+      expect(preset.altText, isNull);
+    });
+
+    test('parses optional alt_text and normalizes blank values to null', () {
+      final withAlt = Preset.fromJson({
+        'id': 'tokyo',
+        'name': 'Tokyo',
+        'image_url': 'https://example.com/tokyo.png',
+        'video_url': 'https://example.com/tokyo.mp4',
+        'alt_text': '  Clear 68°F skies over miniature Tokyo Tower.  ',
+      });
+      expect(withAlt.altText, 'Clear 68°F skies over miniature Tokyo Tower.');
+
+      final withBlankAlt = Preset.fromJson({
+        'id': 'paris',
+        'name': 'Paris',
+        'image_url': 'https://example.com/paris.png',
+        'video_url': 'https://example.com/paris.mp4',
+        'alt_text': '   ',
+      });
+      expect(withBlankAlt.altText, isNull);
     });
   });
 }
