@@ -57,7 +57,13 @@ func main() {
 	defer dbService.Close()
 
 	// Weather Orchestrator
-	weatherService := weather.NewService(mapsService, genaiService, storageService, dbService)
+	weatherService := weather.NewService(
+		mapsService,
+		genaiService,
+		storageService,
+		dbService,
+		weather.WithMaxConcurrentGenerations(cfg.MaxConcurrentWeather),
+	)
 
 	handler := &api.Handler{
 		DB:             dbService,
@@ -71,11 +77,10 @@ func main() {
 
 	// API Routes
 	cleanupAPI := api.MountAPIRoutes(r, handler, api.APIRouteOptions{
-		WeatherRatePerMin:    cfg.WeatherRatePerMin,
-		WeatherRateBurst:     cfg.WeatherRateBurst,
-		PresetsRatePerMin:    cfg.PresetsRatePerMin,
-		PresetsRateBurst:     cfg.PresetsRateBurst,
-		MaxConcurrentWeather: cfg.MaxConcurrentWeather,
+		WeatherRatePerMin: cfg.WeatherRatePerMin,
+		WeatherRateBurst:  cfg.WeatherRateBurst,
+		PresetsRatePerMin: cfg.PresetsRatePerMin,
+		PresetsRateBurst:  cfg.PresetsRateBurst,
 	})
 	defer cleanupAPI()
 

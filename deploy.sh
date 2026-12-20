@@ -14,10 +14,12 @@
 #     GOOGLE_MAPS_API_KEY  - Google Maps API Key (Geocoding), or GOOGLE_MAPS_SECRET (Secret Manager ref, e.g. google-maps-key:latest)
 #
 #   Optional:
-#     PROJECT_ID           - GCP Project ID (Defaults to active gcloud config)
-#     REGION               - Cloud Run Region (Defaults to 'us-central1')
-#     SERVICE_NAME         - Cloud Run Service Name (Defaults to 'banana-weather')
-#     MAX_INSTANCES        - Cloud Run max instances cap (Defaults to '10')
+#     PROJECT_ID             - GCP Project ID (Defaults to active gcloud config)
+#     REGION                 - Cloud Run Region (Defaults to 'us-central1')
+#     SERVICE_NAME           - Cloud Run Service Name (Defaults to 'banana-weather')
+#     MAX_INSTANCES          - Cloud Run max instances cap (Defaults to '10')
+#     CONCURRENCY            - Cloud Run max concurrent requests per instance (Defaults to '80')
+#     MAX_CONCURRENT_WEATHER - Max concurrent uncached weather generation flights per instance (Defaults to backend default '20')
 #
 
 # Load environment variables from .env
@@ -89,7 +91,12 @@ echo "Bucket: $GENMEDIA_BUCKET"
 echo "Firestore DB: $FIRESTORE_DATABASE"
 
 MAX_INSTANCES="${MAX_INSTANCES:-10}"
+CONCURRENCY="${CONCURRENCY:-80}"
 ENV_VARS="GOOGLE_CLOUD_PROJECT=$PROJECT_ID,IMAGE_LOCATION=$IMAGE_LOCATION,VEO_LOCATION=$VEO_LOCATION,GENMEDIA_BUCKET=$GENMEDIA_BUCKET,FIRESTORE_DATABASE=$FIRESTORE_DATABASE,GEMINI_IMAGE=${GEMINI_IMAGE:-gemini-nano-banana-2.1},VEO_MODEL=${VEO_MODEL:-veo-3.1-lite-generate-001}"
+
+if [ -n "$MAX_CONCURRENT_WEATHER" ]; then
+  ENV_VARS="$ENV_VARS,MAX_CONCURRENT_WEATHER=$MAX_CONCURRENT_WEATHER"
+fi
 
 if [ -z "$GOOGLE_MAPS_SECRET" ]; then
   ENV_VARS="GOOGLE_MAPS_API_KEY=$GOOGLE_MAPS_API_KEY,$ENV_VARS"
@@ -101,6 +108,7 @@ ARGS=(
   "--project" "$PROJECT_ID"
   "--region" "$REGION"
   "--max-instances" "$MAX_INSTANCES"
+  "--concurrency" "$CONCURRENCY"
   "--allow-unauthenticated"
   "--set-env-vars" "$ENV_VARS"
 )

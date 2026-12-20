@@ -448,11 +448,10 @@ func TestMountAPIRoutes_CoalescesAcrossIPsAndRateLimitsSingleIP(t *testing.T) {
 
 	r := chi.NewRouter()
 	cleanup := MountAPIRoutes(r, h, APIRouteOptions{
-		WeatherRatePerMin:    6,
-		WeatherRateBurst:     2,
-		PresetsRatePerMin:    60,
-		PresetsRateBurst:     10,
-		MaxConcurrentWeather: 10,
+		WeatherRatePerMin: 6,
+		WeatherRateBurst:  2,
+		PresetsRatePerMin: 60,
+		PresetsRateBurst:  10,
 	})
 	defer cleanup()
 
@@ -586,5 +585,175 @@ func TestHandleGetWeather_StaleCuratedPreset_PreservesPreset(t *testing.T) {
 	}
 	if !stored.IsPreset || stored.Category != "Cities" {
 		t.Errorf("stored preset mutated: %+v", stored)
+	}
+}
+
+type echoFakeMaps struct{}
+
+func (echoFakeMaps) GetReverseGeocoding(ctx context.Context, lat, lng float64) (string, error) {
+	return fmt.Sprintf("%.2f,%.2f", lat, lng), nil
+}
+
+func (echoFakeMaps) GetCityLocation(ctx context.Context, city string) (string, float64, float64, error) {
+	return city, 0, 0, nil
+}
+
+type gatedGenAI struct {
+	mu         sync.Mutex
+	started    map[string]chan struct{}
+	gates      map[string]chan struct{}
+	imageCalls atomic.Int32
+}
+
+func (g *gatedGenAI) GenerateImage(ctx context.Context, city, extra string, mode int) (string, error) {
+	g.imageCalls.Add(1)
+	g.mu.Lock()
+	startedCh := g.started[city]
+	gateCh := g.gates[city]
+	g.mu.Unlock()
+
+	if startedCh != nil {
+		select {
+		case <-startedCh:
+		default:
+			close(startedCh)
+		}
+	}
+	if gateCh != nil {
+		select {
+		case <-gateCh:
+		case <-ctx.Done():
+			return "", ctx.Err()
+		}
+	}
+	return "img-" + city, nil
+}
+
+func (g *gatedGenAI) GenerateVideo(ctx context.Context, inputURI, prompt string) (string, error) {
+	return "gs://bucket/video.mp4", nil
+}
+
+func TestMountAPIRoutes_CachedRequestsSucceedWhileGenerationSaturated(t *testing.T) {
+	const maxConcurrent = 2
+
+	gate1 := make(chan struct{})
+	gate2 := make(chan struct{})
+	started1 := make(chan struct{})
+	started2 := make(chan struct{})
+
+	genai := &gatedGenAI{
+		started: map[string]chan struct{}{
+			"Uncached1": started1,
+			"Uncached2": started2,
+		},
+		gates: map[string]chan struct{}{
+			"Uncached1": gate1,
+			"Uncached2": gate2,
+		},
+	}
+	repo := &memLocationRepo{
+		locs: map[string]database.Location{
+			"paris": {
+				ID:          "paris",
+				Name:        "Paris",
+				ImageURL:    "https://storage.googleapis.com/bucket/paris.png",
+				VideoURL:    "https://storage.googleapis.com/bucket/paris.mp4",
+				IsPreset:    true,
+				LastUpdated: time.Now(),
+			},
+		},
+	}
+	svc := weather.NewService(
+		echoFakeMaps{},
+		genai,
+		&fakeStorage{publicURL: "https://storage.googleapis.com/bucket/img.png", gsURI: "gs://bucket/img.png"},
+		repo,
+		weather.WithMaxConcurrentGenerations(maxConcurrent),
+	)
+	h := &Handler{Weather: svc}
+
+	r := chi.NewRouter()
+	cleanup := MountAPIRoutes(r, h, APIRouteOptions{
+		WeatherRatePerMin: 600,
+		WeatherRateBurst:  50,
+		PresetsRatePerMin: 600,
+		PresetsRateBurst:  50,
+	})
+	defer cleanup()
+
+	// Saturate all maxConcurrent generation slots with distinct uncached cities.
+	rec1 := httptest.NewRecorder()
+	rec2 := httptest.NewRecorder()
+	doneUncached := make(chan struct{}, 2)
+	go func() {
+		req := httptest.NewRequest(http.MethodGet, "/api/weather?city=Uncached1", nil)
+		req.Header.Set("X-Forwarded-For", "203.0.113.1")
+		r.ServeHTTP(rec1, req)
+		doneUncached <- struct{}{}
+	}()
+	go func() {
+		req := httptest.NewRequest(http.MethodGet, "/api/weather?city=Uncached2", nil)
+		req.Header.Set("X-Forwarded-For", "203.0.113.2")
+		r.ServeHTTP(rec2, req)
+		doneUncached <- struct{}{}
+	}()
+
+	<-started1
+	<-started2
+
+	// While generation capacity is full, cached /api/weather requests must still return HTTP 200.
+	const cachedCallers = 5
+	var wg sync.WaitGroup
+	cachedRecs := make([]*httptest.ResponseRecorder, cachedCallers)
+	for i := range cachedCallers {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodGet, "/api/weather?city=Paris", nil)
+			req.Header.Set("X-Forwarded-For", fmt.Sprintf("203.0.113.%d", 10+idx))
+			r.ServeHTTP(rec, req)
+			cachedRecs[idx] = rec
+		}(i)
+	}
+	wg.Wait()
+
+	for i, rec := range cachedRecs {
+		if rec.Code != http.StatusOK {
+			t.Fatalf("cached caller %d status = %d, want 200", i, rec.Code)
+		}
+		events := parseSSE(t, rec.Body.String())
+		if _, ok := firstEvent(events, "result"); !ok {
+			t.Errorf("cached caller %d missing result event; got %v", i, eventNames(events))
+		}
+		if _, ok := firstEvent(events, "video"); !ok {
+			t.Errorf("cached caller %d missing video event; got %v", i, eventNames(events))
+		}
+	}
+
+	// An extra distinct uncached city receives an SSE error event (not HTTP 429) without starting generation.
+	rec3 := httptest.NewRecorder()
+	req3 := httptest.NewRequest(http.MethodGet, "/api/weather?city=Uncached3", nil)
+	req3.Header.Set("X-Forwarded-For", "203.0.113.3")
+	r.ServeHTTP(rec3, req3)
+	if rec3.Code != http.StatusOK {
+		t.Errorf("Uncached3 while full status = %d, want 200 (SSE stream with error event)", rec3.Code)
+	}
+	events3 := parseSSE(t, rec3.Body.String())
+	if errEv, ok := firstEvent(events3, "error"); !ok || errEv.data == "" {
+		t.Errorf("Uncached3 while full missing SSE error event; got %v", events3)
+	}
+	if got := genai.imageCalls.Load(); got != maxConcurrent {
+		t.Errorf("GenerateImage calls while full = %d, want %d", got, maxConcurrent)
+	}
+
+	// Release active flights and verify both finish cleanly.
+	close(gate1)
+	close(gate2)
+	<-doneUncached
+	<-doneUncached
+
+	if rec1.Code != http.StatusOK || rec2.Code != http.StatusOK {
+		t.Errorf("uncached flight statuses = (%d, %d), want (200, 200)", rec1.Code, rec2.Code)
 	}
 }

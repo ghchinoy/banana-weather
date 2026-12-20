@@ -178,6 +178,24 @@ func (f *weatherFlight) getErr() error {
 	return err
 }
 
+// ErrGenerationCapacityFull is returned when all concurrent generation flight slots are in use.
+var ErrGenerationCapacityFull = errors.New("generation capacity full")
+
+// ServiceOption configures optional behavior on a weather Service.
+type ServiceOption func(*Service)
+
+// WithMaxConcurrentGenerations caps the number of active uncached generation flights.
+// Values <= 0 allow unlimited concurrent generation flights.
+func WithMaxConcurrentGenerations(limit int) ServiceOption {
+	return func(s *Service) {
+		if limit > 0 {
+			s.genSem = make(chan struct{}, limit)
+		} else {
+			s.genSem = nil
+		}
+	}
+}
+
 // Service coordinates geocoding, Firestore caching, and GenAI media generation.
 type Service struct {
 	Maps    MapService
@@ -188,11 +206,12 @@ type Service struct {
 	mu            sync.Mutex
 	flights       map[string]*weatherFlight
 	flightTimeout time.Duration
+	genSem        chan struct{}
 }
 
 // NewService constructs a weather orchestration Service from its dependencies.
-func NewService(m MapService, g GenAIService, s StorageService, db LocationRepo) *Service {
-	return &Service{
+func NewService(m MapService, g GenAIService, s StorageService, db LocationRepo, opts ...ServiceOption) *Service {
+	svc := &Service{
 		Maps:          m,
 		GenAI:         g,
 		Storage:       s,
@@ -200,6 +219,12 @@ func NewService(m MapService, g GenAIService, s StorageService, db LocationRepo)
 		flights:       make(map[string]*weatherFlight),
 		flightTimeout: defaultFlightTimeout,
 	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(svc)
+		}
+	}
+	return svc
 }
 
 // WeatherResponse mirrors the JSON response expected by the frontend.
@@ -340,7 +365,13 @@ func (s *Service) GetWeatherFlow(ctx context.Context, cityQuery, latStr, lngStr 
 	}
 
 	// 4. Coalesce concurrent cache misses into a single shared flight per locID.
-	f, sub, replay, isLeader := s.getOrStartFlight(locID)
+	f, sub, replay, isLeader, err := s.getOrStartFlight(locID)
+	if err != nil {
+		if errors.Is(err, ErrGenerationCapacityFull) {
+			sendStatus("error", "Server is busy generating forecasts. Please try again shortly.")
+		}
+		return err
+	}
 	if isLeader {
 		go s.runFlight(locID, formattedCity, allowCacheWrite, f)
 	}
@@ -359,7 +390,7 @@ func (s *Service) subscribeActiveFlight(locID string) (*weatherFlight, *flightSu
 	return f, sub, replay
 }
 
-func (s *Service) getOrStartFlight(locID string) (*weatherFlight, *flightSubscriber, []flightEvent, bool) {
+func (s *Service) getOrStartFlight(locID string) (*weatherFlight, *flightSubscriber, []flightEvent, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -368,13 +399,27 @@ func (s *Service) getOrStartFlight(locID string) (*weatherFlight, *flightSubscri
 	}
 	if f := s.flights[locID]; f != nil {
 		sub, replay := f.subscribe()
-		return f, sub, replay, false
+		return f, sub, replay, false, nil
+	}
+
+	if s.genSem != nil {
+		select {
+		case s.genSem <- struct{}{}:
+		default:
+			return nil, nil, nil, false, ErrGenerationCapacityFull
+		}
 	}
 
 	f := newWeatherFlight()
 	s.flights[locID] = f
 	sub, replay := f.subscribe()
-	return f, sub, replay, true
+	return f, sub, replay, true, nil
+}
+
+func (s *Service) releaseGenSlot() {
+	if s.genSem != nil {
+		<-s.genSem
+	}
 }
 
 func (s *Service) finishFlight(locID string, f *weatherFlight, err error) {
@@ -388,13 +433,6 @@ func (s *Service) finishFlight(locID string, f *weatherFlight, err error) {
 }
 
 func (s *Service) runFlight(locID, formattedCity string, allowCacheWrite bool, f *weatherFlight) {
-	timeout := s.flightTimeout
-	if timeout <= 0 {
-		timeout = defaultFlightTimeout
-	}
-	flightCtx, cancel := context.WithTimeout(context.Background(), timeout)
-	defer cancel()
-
 	var flightErr error
 	defer func() {
 		if r := recover(); r != nil {
@@ -402,8 +440,16 @@ func (s *Service) runFlight(locID, formattedCity string, allowCacheWrite bool, f
 			f.broadcast("error", "Failed to generate weather forecast.")
 			flightErr = fmt.Errorf("weather flight panic: %v", r)
 		}
+		s.releaseGenSlot()
 		s.finishFlight(locID, f, flightErr)
 	}()
+
+	timeout := s.flightTimeout
+	if timeout <= 0 {
+		timeout = defaultFlightTimeout
+	}
+	flightCtx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
 
 	flightErr = s.executeGenerationPipeline(flightCtx, locID, formattedCity, allowCacheWrite, f.broadcast)
 }

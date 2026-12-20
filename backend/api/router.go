@@ -4,17 +4,16 @@ import (
 	"github.com/go-chi/chi/v5"
 )
 
-// APIRouteOptions configures rate limits and concurrency caps for /api routes.
+// APIRouteOptions configures per-IP rate limits for /api routes.
 type APIRouteOptions struct {
-	WeatherRatePerMin    float64
-	WeatherRateBurst     int
-	PresetsRatePerMin    float64
-	PresetsRateBurst     int
-	MaxConcurrentWeather int
+	WeatherRatePerMin float64
+	WeatherRateBurst  int
+	PresetsRatePerMin float64
+	PresetsRateBurst  int
 }
 
-// MountAPIRoutes registers /api/weather and /api/presets with per-IP rate limiting
-// and concurrency protection. Call the returned cleanup function on shutdown.
+// MountAPIRoutes registers /api/weather and /api/presets with per-IP rate limiting.
+// Call the returned cleanup function on shutdown.
 func MountAPIRoutes(r chi.Router, h *Handler, opts APIRouteOptions) func() {
 	weatherLimiter := NewIPRateLimiter(RateLimitConfig{
 		RequestsPerMin: opts.WeatherRatePerMin,
@@ -28,7 +27,6 @@ func MountAPIRoutes(r chi.Router, h *Handler, opts APIRouteOptions) func() {
 	r.Route("/api", func(r chi.Router) {
 		r.With(
 			weatherLimiter.Middleware,
-			ConcurrencyLimit(opts.MaxConcurrentWeather),
 		).Get("/weather", h.HandleGetWeather)
 
 		r.With(

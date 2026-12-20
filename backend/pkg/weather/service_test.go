@@ -967,3 +967,418 @@ func TestGetWeatherFlow_StaleNonPresetRefreshesCache(t *testing.T) {
 		t.Errorf("stored VideoURL = %q, want fresh video URL", stored.VideoURL)
 	}
 }
+
+// -- Generation concurrency semaphore tests --
+
+type echoMapService struct{}
+
+func (echoMapService) GetReverseGeocoding(ctx context.Context, lat, lng float64) (string, error) {
+	return fmt.Sprintf("%.2f,%.2f", lat, lng), nil
+}
+
+func (echoMapService) GetCityLocation(ctx context.Context, city string) (string, float64, float64, error) {
+	return city, 0, 0, nil
+}
+
+type cityGatedGenAI struct {
+	mu          sync.Mutex
+	gates       map[string]chan struct{}
+	started     map[string]chan struct{}
+	panicCities map[string]bool
+	imageCalls  atomic.Int32
+	videoCalls  atomic.Int32
+}
+
+func (g *cityGatedGenAI) GenerateImage(ctx context.Context, city, extra string, mode int) (string, error) {
+	g.imageCalls.Add(1)
+
+	g.mu.Lock()
+	shouldPanic := g.panicCities[city]
+	startedCh := g.started[city]
+	gateCh := g.gates[city]
+	g.mu.Unlock()
+
+	if startedCh != nil {
+		select {
+		case <-startedCh:
+		default:
+			close(startedCh)
+		}
+	}
+	if shouldPanic {
+		panic("simulated image generation panic for " + city)
+	}
+	if gateCh != nil {
+		select {
+		case <-gateCh:
+		case <-ctx.Done():
+			return "", ctx.Err()
+		}
+	}
+	return "img-" + city, nil
+}
+
+func (g *cityGatedGenAI) GenerateVideo(ctx context.Context, inputURI, prompt string) (string, error) {
+	g.videoCalls.Add(1)
+	return "gs://bucket/video.mp4", nil
+}
+
+func TestGetWeatherFlow_GenerationSemaphore_AllowsCachedAndCoalesced(t *testing.T) {
+	gateA := make(chan struct{})
+	gateB := make(chan struct{})
+	startedA := make(chan struct{})
+	startedB := make(chan struct{})
+
+	genai := &cityGatedGenAI{
+		gates:   map[string]chan struct{}{"CityA": gateA, "CityB": gateB},
+		started: map[string]chan struct{}{"CityA": startedA, "CityB": startedB},
+	}
+	storage := &concurrentStorage{
+		gsURI:     "gs://bucket/img.png",
+		publicURL: "https://storage.googleapis.com/bucket/img.png",
+	}
+	db := &concurrentDB{
+		store: map[string]database.Location{
+			sanitizeID("Paris, France"): {
+				ID:          sanitizeID("Paris, France"),
+				Name:        "Paris, France",
+				ImageURL:    "https://storage.googleapis.com/bucket/paris.png",
+				VideoURL:    "https://storage.googleapis.com/bucket/paris.mp4",
+				IsPreset:    true,
+				LastUpdated: time.Now(),
+			},
+		},
+	}
+
+	svc := NewService(echoMapService{}, genai, storage, db, WithMaxConcurrentGenerations(2))
+
+	doneA := make(chan error, 1)
+	doneB := make(chan error, 1)
+	go func() {
+		doneA <- svc.GetWeatherFlow(t.Context(), "CityA", "", "", func(event, data string) {})
+	}()
+	go func() {
+		doneB <- svc.GetWeatherFlow(t.Context(), "CityB", "", "", func(event, data string) {})
+	}()
+
+	// Wait until both generation slots are saturated.
+	<-startedA
+	<-startedB
+
+	// 1. Cached preset city must succeed immediately even while all generation slots are full.
+	var cachedEvents []recordedEvent
+	if err := svc.GetWeatherFlow(t.Context(), "Paris, France", "", "", func(event, data string) {
+		cachedEvents = append(cachedEvents, recordedEvent{event: event, data: data})
+	}); err != nil {
+		t.Fatalf("cached city GetWeatherFlow error = %v, want nil", err)
+	}
+	if _, ok := findEventData(cachedEvents, "result"); !ok {
+		t.Errorf("cached city missing result event; got %v", cachedEvents)
+	}
+	if videoURL, ok := findEventData(cachedEvents, "video"); !ok || videoURL != "https://storage.googleapis.com/bucket/paris.mp4" {
+		t.Errorf("cached city video = (%q, %v), want paris.mp4", videoURL, ok)
+	}
+
+	// 2. Coalesced follower for an active flight must subscribe without consuming a slot.
+	followerSubscribed := make(chan struct{})
+	var subOnce sync.Once
+	var followerMu sync.Mutex
+	var followerEvents []recordedEvent
+	followerDone := make(chan error, 1)
+	go func() {
+		followerDone <- svc.GetWeatherFlow(t.Context(), "CityA", "", "", func(event, data string) {
+			followerMu.Lock()
+			followerEvents = append(followerEvents, recordedEvent{event: event, data: data})
+			followerMu.Unlock()
+			if event == "status" && strings.Contains(data, "Getting a banana image") {
+				subOnce.Do(func() { close(followerSubscribed) })
+			}
+		})
+	}()
+
+	select {
+	case <-followerSubscribed:
+	case <-time.After(2 * time.Second):
+		close(gateA)
+		close(gateB)
+		t.Fatal("timed out waiting for coalesced follower to subscribe to CityA")
+	}
+
+	// Release both active flights.
+	close(gateA)
+	close(gateB)
+
+	if err := <-doneA; err != nil {
+		t.Fatalf("CityA error = %v, want nil", err)
+	}
+	if err := <-doneB; err != nil {
+		t.Fatalf("CityB error = %v, want nil", err)
+	}
+	if err := <-followerDone; err != nil {
+		t.Fatalf("CityA follower error = %v, want nil", err)
+	}
+
+	followerMu.Lock()
+	fEvs := append([]recordedEvent(nil), followerEvents...)
+	followerMu.Unlock()
+	if _, ok := findEventData(fEvs, "result"); !ok {
+		t.Errorf("coalesced follower missing result event; got %v", fEvs)
+	}
+	if _, ok := findEventData(fEvs, "video"); !ok {
+		t.Errorf("coalesced follower missing video event; got %v", fEvs)
+	}
+	if got := genai.imageCalls.Load(); got != 2 {
+		t.Errorf("GenerateImage calls = %d, want 2", got)
+	}
+	if got := len(svc.genSem); got != 0 {
+		t.Errorf("remaining semaphore slots held = %d, want 0", got)
+	}
+}
+
+func TestGetWeatherFlow_GenerationSemaphore_RejectsExtraAndRecovers(t *testing.T) {
+	gateA := make(chan struct{})
+	gateB := make(chan struct{})
+	startedA := make(chan struct{})
+	startedB := make(chan struct{})
+
+	genai := &cityGatedGenAI{
+		gates:   map[string]chan struct{}{"CityA": gateA, "CityB": gateB},
+		started: map[string]chan struct{}{"CityA": startedA, "CityB": startedB},
+	}
+	storage := &concurrentStorage{
+		gsURI:     "gs://bucket/img.png",
+		publicURL: "https://storage.googleapis.com/bucket/img.png",
+	}
+	svc := NewService(echoMapService{}, genai, storage, &concurrentDB{}, WithMaxConcurrentGenerations(2))
+
+	doneA := make(chan error, 1)
+	doneB := make(chan error, 1)
+	go func() {
+		doneA <- svc.GetWeatherFlow(t.Context(), "CityA", "", "", func(event, data string) {})
+	}()
+	go func() {
+		doneB <- svc.GetWeatherFlow(t.Context(), "CityB", "", "", func(event, data string) {})
+	}()
+
+	<-startedA
+	<-startedB
+
+	// 3rd distinct uncached city must be rejected with SSE error and ErrGenerationCapacityFull.
+	var rejectedEvents []recordedEvent
+	err := svc.GetWeatherFlow(t.Context(), "CityC", "", "", func(event, data string) {
+		rejectedEvents = append(rejectedEvents, recordedEvent{event: event, data: data})
+	})
+	if !errors.Is(err, ErrGenerationCapacityFull) {
+		t.Fatalf("CityC error = %v, want ErrGenerationCapacityFull", err)
+	}
+	errMsg, hasErr := findEventData(rejectedEvents, "error")
+	if !hasErr || errMsg == "" {
+		t.Errorf("CityC missing SSE error event; got %v", rejectedEvents)
+	}
+
+	// Rejected city must not be registered in svc.flights.
+	svc.mu.Lock()
+	_, registered := svc.flights[sanitizeID("CityC")]
+	svc.mu.Unlock()
+	if registered {
+		t.Errorf("rejected CityC should not be registered in svc.flights")
+	}
+	if got := genai.imageCalls.Load(); got != 2 {
+		t.Errorf("GenerateImage calls while full = %d, want 2", got)
+	}
+
+	// Complete one active flight (CityA), then CityC should succeed.
+	close(gateA)
+	if err := <-doneA; err != nil {
+		t.Fatalf("CityA error = %v, want nil", err)
+	}
+
+	var retryEvents []recordedEvent
+	if err := svc.GetWeatherFlow(t.Context(), "CityC", "", "", func(event, data string) {
+		retryEvents = append(retryEvents, recordedEvent{event: event, data: data})
+	}); err != nil {
+		t.Fatalf("CityC retry after slot freed error = %v, want nil", err)
+	}
+	if _, ok := findEventData(retryEvents, "result"); !ok {
+		t.Errorf("CityC retry missing result event; got %v", retryEvents)
+	}
+	if _, ok := findEventData(retryEvents, "video"); !ok {
+		t.Errorf("CityC retry missing video event; got %v", retryEvents)
+	}
+
+	close(gateB)
+	if err := <-doneB; err != nil {
+		t.Fatalf("CityB error = %v, want nil", err)
+	}
+	if got := len(svc.genSem); got != 0 {
+		t.Errorf("remaining semaphore slots held = %d, want 0", got)
+	}
+	svc.mu.Lock()
+	remainingFlights := len(svc.flights)
+	svc.mu.Unlock()
+	if remainingFlights != 0 {
+		t.Errorf("remaining active flights = %d, want 0", remainingFlights)
+	}
+}
+
+func TestGetWeatherFlow_GenerationSemaphore_ReleasesSlotOnPanic(t *testing.T) {
+	genai := &cityGatedGenAI{
+		panicCities: map[string]bool{"PanicCity": true},
+	}
+	storage := &concurrentStorage{
+		gsURI:     "gs://bucket/img.png",
+		publicURL: "https://storage.googleapis.com/bucket/img.png",
+	}
+	svc := NewService(echoMapService{}, genai, storage, &concurrentDB{}, WithMaxConcurrentGenerations(1))
+
+	var panicEvents []recordedEvent
+	err := svc.GetWeatherFlow(t.Context(), "PanicCity", "", "", func(event, data string) {
+		panicEvents = append(panicEvents, recordedEvent{event: event, data: data})
+	})
+	if err == nil || !strings.Contains(err.Error(), "panic") {
+		t.Fatalf("PanicCity error = %v, want panic error", err)
+	}
+	if _, ok := findEventData(panicEvents, "error"); !ok {
+		t.Errorf("PanicCity missing SSE error event; got %v", panicEvents)
+	}
+	if got := len(svc.genSem); got != 0 {
+		t.Fatalf("semaphore slots held after panic = %d, want 0", got)
+	}
+
+	// Next distinct uncached city must acquire the freed slot and succeed.
+	var nextEvents []recordedEvent
+	if err := svc.GetWeatherFlow(t.Context(), "HealthyCity", "", "", func(event, data string) {
+		nextEvents = append(nextEvents, recordedEvent{event: event, data: data})
+	}); err != nil {
+		t.Fatalf("HealthyCity after panic error = %v, want nil", err)
+	}
+	if _, ok := findEventData(nextEvents, "result"); !ok {
+		t.Errorf("HealthyCity missing result event; got %v", nextEvents)
+	}
+	if got := len(svc.genSem); got != 0 {
+		t.Errorf("semaphore slots held after HealthyCity = %d, want 0", got)
+	}
+}
+
+func TestGetWeatherFlow_GenerationSemaphore_ReleasesSlotOnTimeoutAndDisconnect(t *testing.T) {
+	t.Run("flight timeout releases slot", func(t *testing.T) {
+		gate := make(chan struct{})
+		defer close(gate)
+		genai := &cityGatedGenAI{
+			gates: map[string]chan struct{}{"SlowCity": gate},
+		}
+		storage := &concurrentStorage{
+			gsURI:     "gs://bucket/img.png",
+			publicURL: "https://storage.googleapis.com/bucket/img.png",
+		}
+		svc := NewService(echoMapService{}, genai, storage, &concurrentDB{}, WithMaxConcurrentGenerations(1))
+		svc.flightTimeout = 40 * time.Millisecond
+
+		err := svc.GetWeatherFlow(t.Context(), "SlowCity", "", "", func(event, data string) {})
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("SlowCity error = %v, want context.DeadlineExceeded", err)
+		}
+		if got := len(svc.genSem); got != 0 {
+			t.Fatalf("semaphore slots held after timeout = %d, want 0", got)
+		}
+
+		// Subsequent uncached city succeeds.
+		if err := svc.GetWeatherFlow(t.Context(), "FastCity", "", "", func(event, data string) {}); err != nil {
+			t.Fatalf("FastCity after timeout error = %v, want nil", err)
+		}
+	})
+
+	t.Run("client disconnect does not leak slot", func(t *testing.T) {
+		started := make(chan struct{})
+		gate := make(chan struct{})
+		genai := &cityGatedGenAI{
+			started: map[string]chan struct{}{"DisconnectCity": started},
+			gates:   map[string]chan struct{}{"DisconnectCity": gate},
+		}
+		storage := &concurrentStorage{
+			gsURI:     "gs://bucket/img.png",
+			publicURL: "https://storage.googleapis.com/bucket/img.png",
+		}
+		svc := NewService(echoMapService{}, genai, storage, &concurrentDB{}, WithMaxConcurrentGenerations(1))
+
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan error, 1)
+		go func() {
+			done <- svc.GetWeatherFlow(ctx, "DisconnectCity", "", "", func(event, data string) {})
+		}()
+
+		<-started
+		cancel()
+		if err := <-done; !errors.Is(err, context.Canceled) {
+			t.Fatalf("DisconnectCity error = %v, want context.Canceled", err)
+		}
+
+		// Unblock the detached flight and wait until it releases the slot.
+		close(gate)
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			if len(svc.genSem) == 0 {
+				break
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		if got := len(svc.genSem); got != 0 {
+			t.Fatalf("semaphore slots held after detached flight finished = %d, want 0", got)
+		}
+
+		if err := svc.GetWeatherFlow(t.Context(), "AfterDisconnect", "", "", func(event, data string) {}); err != nil {
+			t.Fatalf("AfterDisconnect error = %v, want nil", err)
+		}
+	})
+}
+
+func TestGetWeatherFlow_GenerationSemaphore_ZeroOrNegativeIsUnlimited(t *testing.T) {
+	for _, limit := range []int{0, -1} {
+		t.Run(fmt.Sprintf("limit=%d", limit), func(t *testing.T) {
+			gate := make(chan struct{})
+			started1 := make(chan struct{})
+			started2 := make(chan struct{})
+			started3 := make(chan struct{})
+			genai := &cityGatedGenAI{
+				gates: map[string]chan struct{}{
+					"City1": gate,
+					"City2": gate,
+					"City3": gate,
+				},
+				started: map[string]chan struct{}{
+					"City1": started1,
+					"City2": started2,
+					"City3": started3,
+				},
+			}
+			storage := &concurrentStorage{
+				gsURI:     "gs://bucket/img.png",
+				publicURL: "https://storage.googleapis.com/bucket/img.png",
+			}
+			svc := NewService(echoMapService{}, genai, storage, &concurrentDB{}, WithMaxConcurrentGenerations(limit))
+
+			errs := make([]error, 3)
+			var wg sync.WaitGroup
+			for i, city := range []string{"City1", "City2", "City3"} {
+				wg.Add(1)
+				go func(idx int, c string) {
+					defer wg.Done()
+					errs[idx] = svc.GetWeatherFlow(t.Context(), c, "", "", func(event, data string) {})
+				}(i, city)
+			}
+
+			// All 3 must enter GenerateImage concurrently.
+			<-started1
+			<-started2
+			<-started3
+			close(gate)
+			wg.Wait()
+
+			for i, err := range errs {
+				if err != nil {
+					t.Errorf("city %d error = %v, want nil", i+1, err)
+				}
+			}
+		})
+	}
+}
