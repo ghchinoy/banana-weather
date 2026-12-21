@@ -59,6 +59,7 @@ func main() {
 
 	// Weather Orchestrator
 	weatherService := weather.NewService(mapsService, genaiService, storageService, dbService)
+	weatherService.SetMaxFlights(cfg.MaxConcurrentWeather)
 
 	handler := &api.Handler{
 		DB:             dbService,
