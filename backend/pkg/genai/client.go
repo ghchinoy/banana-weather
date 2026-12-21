@@ -3,15 +3,22 @@ package genai
 
 import (
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"log"
 	"math/rand/v2"
+	"mime"
 	"strings"
 	"time"
 
 	"google.golang.org/genai"
+)
+
+const (
+	// DefaultImageOutputMIMEType is the default output image MIME type requested from Vertex AI.
+	DefaultImageOutputMIMEType = "image/jpeg"
+	// DefaultImageCompressionQuality is the default JPEG compression quality (1-100) for Vertex AI image output.
+	DefaultImageCompressionQuality int32 = 85
 )
 
 // Service orchestrates image and video generation across per-location Vertex AI clients.
@@ -20,10 +27,11 @@ type Service struct {
 	imageClient *genai.Client
 	// videoClient is bound to the video region (e.g. "us-central1" for Veo).
 	// It is also used to poll the Veo LRO it created.
-	videoClient *genai.Client
-	bucketName  string
-	imageModel  string
-	videoModel  string
+	videoClient             *genai.Client
+	bucketName              string
+	imageModel              string
+	videoModel              string
+	imageCompressionQuality int32
 }
 
 // NewService builds the GenAI service. The genai Vertex client binds its location
@@ -52,17 +60,85 @@ func NewService(ctx context.Context, projectID, imageLocation, videoLocation, bu
 	}
 
 	return &Service{
-		imageClient: imageClient,
-		videoClient: videoClient,
-		bucketName:  bucketName,
-		imageModel:  imageModel,
-		videoModel:  videoModel,
+		imageClient:             imageClient,
+		videoClient:             videoClient,
+		bucketName:              bucketName,
+		imageModel:              imageModel,
+		videoModel:              videoModel,
+		imageCompressionQuality: DefaultImageCompressionQuality,
 	}, nil
 }
 
-// GenerateImage generates a 9:16 image for the given city.
+// SetImageCompressionQuality overrides the JPEG output compression quality (valid range 1-100).
+// Out-of-range values fall back to DefaultImageCompressionQuality.
+func (s *Service) SetImageCompressionQuality(quality int32) {
+	if quality < 1 || quality > 100 {
+		s.imageCompressionQuality = DefaultImageCompressionQuality
+		return
+	}
+	s.imageCompressionQuality = quality
+}
+
+// ImageExtensionForMIME returns the canonical file extension (with leading dot) for an image MIME type.
+func ImageExtensionForMIME(mimeType string) string {
+	mediaType, _, err := mime.ParseMediaType(mimeType)
+	if err != nil {
+		mediaType = strings.TrimSpace(strings.ToLower(mimeType))
+	} else {
+		mediaType = strings.ToLower(mediaType)
+	}
+	switch mediaType {
+	case "image/jpeg", "image/jpg":
+		return ".jpg"
+	case "image/webp":
+		return ".webp"
+	case "image/png":
+		return ".png"
+	default:
+		return ".png"
+	}
+}
+
+func normalizeImageMIMEType(mimeType string) string {
+	trimmed := strings.TrimSpace(mimeType)
+	if trimmed == "" {
+		return "image/png"
+	}
+	return trimmed
+}
+
+func buildImageGenerateConfig(model string) *genai.GenerateContentConfig {
+	return buildImageGenerateContentConfig(model, DefaultImageCompressionQuality)
+}
+
+func buildImageGenerateContentConfig(model string, compressionQuality int32) *genai.GenerateContentConfig {
+	quality := compressionQuality
+	if quality < 1 || quality > 100 {
+		quality = DefaultImageCompressionQuality
+	}
+	genCfg := &genai.GenerateContentConfig{
+		ResponseModalities: []string{"TEXT", "IMAGE"},
+		ImageConfig: &genai.ImageConfig{
+			AspectRatio:              "9:16",
+			OutputMIMEType:           DefaultImageOutputMIMEType,
+			OutputCompressionQuality: genai.Ptr(quality),
+		},
+	}
+	// gemini-3.1-flash-lite-image rejects tools payloads with HTTP 400 INVALID_ARGUMENT.
+	if !strings.Contains(strings.ToLower(model), "lite") {
+		genCfg.Tools = []*genai.Tool{
+			{GoogleSearch: &genai.GoogleSearch{}},
+		}
+	} else {
+		log.Printf("Skipping GoogleSearch tool for lite image model %s", model)
+	}
+	return genCfg
+}
+
+// GenerateImage generates a 9:16 image and an optional concise plain-text alt description for the given city,
+// returning raw image bytes, MIME type, and alt text.
 // promptMode: 0=Random, 1=Classic, 2=Drink
-func (s *Service) GenerateImage(ctx context.Context, city string, extraContext string, promptMode int) (string, error) {
+func (s *Service) GenerateImage(ctx context.Context, city string, extraContext string, promptMode int) ([]byte, string, string, error) {
 	// a clever prompt inspired by @dotey https://x.com/dotey/status/1993729800922341810?s=20
 	const basePromptTemplate = `Present a clear, 45° top-down view of a vertical (9:16) isometric miniature 3D cartoon scene, highlighting iconic landmarks centered in the composition to showcase precise and delicate modeling.
 
@@ -82,6 +158,8 @@ A close-up of a porcelain [DRINK] cup filled with [DRINK], subtly floating a det
 Miniature streets feature realistic, tiny vehicles moving seamlessly. With cinematic-quality lighting and depth-of-field blurring, the image creates a magical, dreamlike atmosphere. Exceptionally detailed and highly photorealistic, the scene achieves an 8K cinematic finish. 
 
 Display a prominent weather icon at the top-center, with the date (x-small text) and temperature range (medium text) beneath it. The city name (large text) is positioned directly above the weather icon. The weather information has no background and can subtly overlap with the buildings. The text should match the input city's native language. Please retrieve current weather conditions for the specified city before rendering.`
+
+	const altTextInstruction = `In addition to the image, return a concise plain-text alt description (1-2 sentences, no markdown or bullet points) naming the city, current temperature and weather condition, and the key visual elements of the miniature scene.`
 
 	var useSecondary bool
 	switch promptMode {
@@ -110,6 +188,7 @@ Display a prominent weather icon at the top-center, with the date (x-small text)
 	if extraContext != "" {
 		prompt += fmt.Sprintf("\n\nContext/Setting: %s", extraContext)
 	}
+	prompt += "\n\n" + altTextInstruction
 
 	model := s.imageModel
 	if model == "" {
@@ -118,58 +197,108 @@ Display a prominent weather icon at the top-center, with the date (x-small text)
 
 	log.Printf("Generating image for city: %s using model: %s (GenerateContent)", city, model)
 
-	genCfg := &genai.GenerateContentConfig{
-		ResponseModalities: []string{"IMAGE"},
-		ImageConfig: &genai.ImageConfig{
-			AspectRatio: "9:16",
-		},
-	}
-	// gemini-3.1-flash-lite-image rejects tools payloads with HTTP 400 INVALID_ARGUMENT.
-	if !strings.Contains(strings.ToLower(model), "lite") {
-		genCfg.Tools = []*genai.Tool{
-			{GoogleSearch: &genai.GoogleSearch{}},
-		}
-	} else {
-		log.Printf("Skipping GoogleSearch tool for lite image model %s", model)
-	}
+	genCfg := buildImageGenerateContentConfig(model, s.imageCompressionQuality)
 
 	resp, err := s.imageClient.Models.GenerateContent(ctx, model, genai.Text(prompt), genCfg)
 	if err != nil {
 		log.Printf("GenAI GenerateContent failed: %v", err)
-		return "", fmt.Errorf("genai error: %w", err)
+		return nil, "", "", fmt.Errorf("genai error: %w", err)
 	}
 
 	if len(resp.Candidates) == 0 || resp.Candidates[0].Content == nil || len(resp.Candidates[0].Content.Parts) == 0 {
 		log.Printf("GenAI returned no candidates or parts")
-		return "", fmt.Errorf("no content generated")
+		return nil, "", "", fmt.Errorf("no content generated")
 	}
 
-	imgBytes := extractFinalImageBytes(resp.Candidates[0].Content.Parts)
+	parts := resp.Candidates[0].Content.Parts
+	imgBytes, mimeType := extractFinalImageBytes(parts)
 	if len(imgBytes) > 0 {
-		log.Printf("Image generated successfully. Bytes: %d", len(imgBytes))
-		return base64.StdEncoding.EncodeToString(imgBytes), nil
+		altText := extractAltText(parts)
+		log.Printf("Image generated successfully. Bytes: %d, MIME: %s, AltText len: %d", len(imgBytes), mimeType, len(altText))
+		return imgBytes, mimeType, altText, nil
 	}
 
 	log.Printf("No inline image data found in response")
-	return "", fmt.Errorf("no image data found in response")
+	return nil, "", "", fmt.Errorf("no image data found in response")
 }
 
-// extractFinalImageBytes selects the final non-thought image part from a candidate's parts.
+const maxAltTextRunes = 360
+
+// extractAltText collects non-thought text parts from a candidate and returns a sanitized
+// single-line plain-text description suitable for assistive technology labels.
+func extractAltText(parts []*genai.Part) string {
+	var segments []string
+	for _, part := range parts {
+		if part == nil || part.Thought {
+			continue
+		}
+		text := strings.TrimSpace(part.Text)
+		if text == "" {
+			continue
+		}
+		segments = append(segments, text)
+	}
+	if len(segments) == 0 {
+		return ""
+	}
+	return sanitizeAltText(strings.Join(segments, " "))
+}
+
+func sanitizeAltText(raw string) string {
+	// Strip common markdown tokens if the model included any despite instructions.
+	s := strings.NewReplacer("**", "", "__", "", "`", "").Replace(raw)
+	lines := strings.Split(s, "\n")
+	var cleanedLines []string
+	for _, line := range lines {
+		line = strings.TrimSpace(line)
+		line = strings.TrimLeft(line, "#")
+		line = strings.TrimSpace(line)
+		for _, prefix := range []string{"- ", "* ", "• "} {
+			if strings.HasPrefix(line, prefix) {
+				line = strings.TrimSpace(strings.TrimPrefix(line, prefix))
+			}
+		}
+		if line != "" {
+			cleanedLines = append(cleanedLines, line)
+		}
+	}
+	s = strings.Join(strings.Fields(strings.Join(cleanedLines, " ")), " ")
+	s = strings.Trim(s, "\"'")
+	s = strings.TrimSpace(s)
+
+	runes := []rune(s)
+	if len(runes) > maxAltTextRunes {
+		truncated := string(runes[:maxAltTextRunes])
+		if idx := strings.LastIndex(truncated, " "); idx > maxAltTextRunes/2 {
+			truncated = truncated[:idx]
+		}
+		s = strings.TrimRight(truncated, " ,;:-") + "..."
+	}
+	return s
+}
+
+// extractFinalImageBytes selects the final non-thought image part from a candidate's parts
+// and returns its raw bytes and MIME type (defaulting to "image/png" when empty).
 // Models with thinking enabled by default (such as gemini-nano-banana-2.1) emit an interim
 // draft image marked Thought=true before the final higher-resolution render (Thought=false).
 // If only thought image parts are present, it falls back to the last image part.
-func extractFinalImageBytes(parts []*genai.Part) []byte {
-	var fallback []byte
+func extractFinalImageBytes(parts []*genai.Part) ([]byte, string) {
+	var fallbackData []byte
+	var fallbackMIME string
 	for _, part := range parts {
 		if part == nil || part.InlineData == nil || len(part.InlineData.Data) == 0 {
 			continue
 		}
 		if !part.Thought {
-			return part.InlineData.Data
+			return part.InlineData.Data, normalizeImageMIMEType(part.InlineData.MIMEType)
 		}
-		fallback = part.InlineData.Data
+		fallbackData = part.InlineData.Data
+		fallbackMIME = part.InlineData.MIMEType
 	}
-	return fallback
+	if len(fallbackData) == 0 {
+		return nil, ""
+	}
+	return fallbackData, normalizeImageMIMEType(fallbackMIME)
 }
 
 // DefaultVideoPrompt is the default camera motion prompt passed to Veo when no override is supplied.
@@ -177,7 +306,7 @@ const DefaultVideoPrompt = "The camera moves in parallax as the elements in the 
 
 // GenerateVideo generates a 9:16 video using Veo 3.1 (Lite by default).
 // Returns: GS URI (string) or error.
-func (s *Service) GenerateVideo(ctx context.Context, inputImageURI string, prompt string) (string, error) {
+func (s *Service) GenerateVideo(ctx context.Context, inputImageURI string, inputImageMIMEType string, prompt string) (string, error) {
 	model := s.videoModel
 	if model == "" {
 		model = "veo-3.1-lite-generate-001"
@@ -187,12 +316,13 @@ func (s *Service) GenerateVideo(ctx context.Context, inputImageURI string, promp
 		prompt = DefaultVideoPrompt
 	}
 
-	log.Printf("Generating video with model %s. Input: %s", model, inputImageURI)
+	mimeType := normalizeImageMIMEType(inputImageMIMEType)
+	log.Printf("Generating video with model %s. Input: %s (%s)", model, inputImageURI, mimeType)
 
 	// Construct the image object
 	image := &genai.Image{
 		GCSURI:   inputImageURI,
-		MIMEType: "image/png",
+		MIMEType: mimeType,
 	}
 
 	// Config

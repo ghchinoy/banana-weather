@@ -24,7 +24,7 @@
                 1.  **Image Layer** (`Positioned.fill`)
                     *   *Condition:* `weatherProvider.imageBase64 != null`
                     *   **Image.memory** (Base64 decoded generated image).
-                    *   *Else:* **Image.asset** (`placeholder_vertical.png`).
+                    *   *Else:* **Image.asset** (`placeholder_vertical.webp`).
                 2.  **Video Layer** (`Positioned.fill`)
                     *   *Condition:* `_videoController != null` AND `initialized`.
                     *   **FittedBox** -> **SizedBox** -> **VideoPlayer** (Looping, Muted).
