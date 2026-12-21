@@ -8,6 +8,7 @@ import (
 	"log"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -464,6 +465,7 @@ func TestMountAPIRoutes_CoalescesAcrossIPsAndRateLimitsSingleIP(t *testing.T) {
 		PresetsRatePerMin:    60,
 		PresetsRateBurst:     10,
 		MaxConcurrentWeather: 10,
+		TrustedProxyCIDRs:    []netip.Prefix{netip.MustParsePrefix("192.0.2.0/24")},
 	})
 	defer cleanup()
 
