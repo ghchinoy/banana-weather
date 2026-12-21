@@ -99,7 +99,7 @@ type fakeMediaGenerator struct {
 	calls     atomic.Int32
 }
 
-func (f *fakeMediaGenerator) GenerateImage(ctx context.Context, city string, extraContext string, promptMode int) (string, error) {
+func (f *fakeMediaGenerator) GenerateImage(ctx context.Context, city string, extraContext string, promptMode int) (string, string, error) {
 	f.calls.Add(1)
 	cur := f.active.Add(1)
 	for {
@@ -117,15 +117,15 @@ func (f *fakeMediaGenerator) GenerateImage(ctx context.Context, city string, ext
 	if f.delay > 0 {
 		select {
 		case <-ctx.Done():
-			return "", ctx.Err()
+			return "", "", ctx.Err()
 		case <-time.After(f.delay):
 		}
 	}
 
 	if f.failCity != "" && city == f.failCity {
-		return "", errors.New("simulated image generation failure")
+		return "", "", errors.New("simulated image generation failure")
 	}
-	return "ZmFrZS1pbWFnZQ==", nil
+	return "ZmFrZS1pbWFnZQ==", "fake alt text for " + city, nil
 }
 
 func (f *fakeMediaGenerator) GenerateVideo(ctx context.Context, inputImageURI string, prompt string) (string, error) {
@@ -279,8 +279,8 @@ func TestRunBatchMode_FallbackGetLocationOnMapMiss(t *testing.T) {
 		t.Errorf("upserted usercity = %+v, want promoted metadata-only update", promoted)
 	}
 	created := store.upserted["newcity"]
-	if created.Name != "New City" || !created.IsPreset || created.ImageURL == "" || created.VideoURL == "" {
-		t.Errorf("upserted newcity = %+v, want newly generated media", created)
+	if created.Name != "New City" || !created.IsPreset || created.ImageURL == "" || created.VideoURL == "" || created.AltText != "fake alt text for NewCity" {
+		t.Errorf("upserted newcity = %+v, want newly generated media and alt text", created)
 	}
 }
 

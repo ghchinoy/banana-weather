@@ -28,7 +28,7 @@ type presetStore interface {
 }
 
 type mediaGenerator interface {
-	GenerateImage(ctx context.Context, city string, extraContext string, promptMode int) (string, error)
+	GenerateImage(ctx context.Context, city string, extraContext string, promptMode int) (string, string, error)
 	GenerateVideo(ctx context.Context, inputImageURI string, prompt string) (string, error)
 }
 
@@ -333,7 +333,7 @@ func processBatchRow(
 	}
 
 	log.Printf("Processing [%d/%d]: %s (%s)", row.index, total, row.name, row.id)
-	imgURL, vidURL, err := processPreset(ctx, gs, ss, row.id, row.city, row.promptCtx, 0)
+	imgURL, vidURL, altText, err := processPreset(ctx, gs, ss, row.id, row.city, row.promptCtx, 0)
 	if err != nil {
 		log.Printf("Error processing %s: %v", row.id, err)
 		return
@@ -346,6 +346,7 @@ func processBatchRow(
 		CityQuery: row.city,
 		ImageURL:  imgURL,
 		VideoURL:  vidURL,
+		AltText:   altText,
 		IsPreset:  true,
 	}
 	if err := db.UpsertLocation(ctx, loc); err != nil {
@@ -379,7 +380,7 @@ func runSingleMode(ctx context.Context, cmd *cobra.Command, force bool, gs *gena
 		return nil
 	}
 
-	imgURL, vidURL, err := processPreset(ctx, gs, ss, id, city, ctxPrompt, style)
+	imgURL, vidURL, altText, err := processPreset(ctx, gs, ss, id, city, ctxPrompt, style)
 	if err != nil {
 		return err
 	}
@@ -390,6 +391,7 @@ func runSingleMode(ctx context.Context, cmd *cobra.Command, force bool, gs *gena
 		CityQuery: city,
 		ImageURL:  imgURL,
 		VideoURL:  vidURL,
+		AltText:   altText,
 		IsPreset:  true,
 	}
 	if err := db.UpsertLocation(ctx, loc); err != nil {
@@ -398,19 +400,19 @@ func runSingleMode(ctx context.Context, cmd *cobra.Command, force bool, gs *gena
 	return nil
 }
 
-func processPreset(ctx context.Context, gs mediaGenerator, ss imageUploader, id, city, promptCtx string, style int) (string, string, error) {
+func processPreset(ctx context.Context, gs mediaGenerator, ss imageUploader, id, city, promptCtx string, style int) (string, string, string, error) {
 	// 1. Generate Image
 	log.Printf("Generating image for %q (style: %d)...", city, style)
-	imgBase64, err := gs.GenerateImage(ctx, city, promptCtx, style)
+	imgBase64, altText, err := gs.GenerateImage(ctx, city, promptCtx, style)
 	if err != nil {
-		return "", "", fmt.Errorf("image gen failed: %w", err)
+		return "", "", "", fmt.Errorf("image gen failed: %w", err)
 	}
 
 	// 2. Upload Image
 	imgFileName := fmt.Sprintf("preset_%s_image_%d.png", id, time.Now().Unix())
 	gsImageURI, publicImageURL, err := ss.UploadImage(ctx, imgBase64, imgFileName)
 	if err != nil {
-		return "", "", fmt.Errorf("image upload failed: %w", err)
+		return "", "", "", fmt.Errorf("image upload failed: %w", err)
 	}
 	log.Printf("Image uploaded: %s", publicImageURL)
 
@@ -418,11 +420,11 @@ func processPreset(ctx context.Context, gs mediaGenerator, ss imageUploader, id,
 	log.Printf("Generating video (Veo)...")
 	videoGsURI, err := gs.GenerateVideo(ctx, gsImageURI, "")
 	if err != nil {
-		return "", "", fmt.Errorf("video gen failed: %w", err)
+		return "", "", "", fmt.Errorf("video gen failed: %w", err)
 	}
 
 	publicVideoURL := "https://storage.googleapis.com/" + strings.TrimPrefix(videoGsURI, "gs://")
 	log.Printf("Video generated: %s", publicVideoURL)
 
-	return publicImageURL, publicVideoURL, nil
+	return publicImageURL, publicVideoURL, altText, nil
 }

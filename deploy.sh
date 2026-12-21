@@ -17,7 +17,13 @@
 #     PROJECT_ID           - GCP Project ID (Defaults to active gcloud config)
 #     REGION               - Cloud Run Region (Defaults to 'us-central1')
 #     SERVICE_NAME         - Cloud Run Service Name (Defaults to 'banana-weather')
-#     MAX_INSTANCES        - Cloud Run max instances cap (Defaults to '10')
+#     MAX_INSTANCES          - Cloud Run max instances cap (Defaults to '10')
+#     CONCURRENCY            - Cloud Run max concurrent requests per instance (Defaults to '80')
+#     MAX_CONCURRENT_WEATHER - Max concurrent uncached weather generation flights per instance (Defaults to backend default '20')
+#     TRUSTED_PROXY_CIDRS  - Comma-separated CIDRs allowed to supply X-Forwarded-For
+#                            (Defaults to Cloud Run internal proxy ranges: '169.254.0.0/16,10.0.0.0/8,127.0.0.0/8,::1/128')
+#     TRUSTED_PROXY_HOPS   - Additional trusted proxy hops in X-Forwarded-For to skip from the right
+#                            (Defaults to '0' for direct Cloud Run *.run.app; set to '1' behind Cloud Load Balancer / GCLB)
 #
 
 # Load environment variables from .env
@@ -89,10 +95,28 @@ echo "Bucket: $GENMEDIA_BUCKET"
 echo "Firestore DB: $FIRESTORE_DATABASE"
 
 MAX_INSTANCES="${MAX_INSTANCES:-10}"
-ENV_VARS="GOOGLE_CLOUD_PROJECT=$PROJECT_ID,IMAGE_LOCATION=$IMAGE_LOCATION,VEO_LOCATION=$VEO_LOCATION,GENMEDIA_BUCKET=$GENMEDIA_BUCKET,FIRESTORE_DATABASE=$FIRESTORE_DATABASE,GEMINI_IMAGE=${GEMINI_IMAGE:-gemini-nano-banana-2.1},VEO_MODEL=${VEO_MODEL:-veo-3.1-lite-generate-001}"
+CONCURRENCY="${CONCURRENCY:-80}"
+# Trusted proxy configuration for per-IP rate limiting (X-Forwarded-For):
+#   - Direct Cloud Run (*.run.app): Google Front End (GFE) connects from Cloud Run's
+#     internal proxy network and appends the connecting client IP as the rightmost
+#     X-Forwarded-For entry. Keep TRUSTED_PROXY_HOPS=0.
+#   - Cloud Load Balancer (GCLB) in front of Cloud Run: GCLB appends one extra proxy
+#     hop to the right of the client IP. Set TRUSTED_PROXY_HOPS=1 (or add GCLB's
+#     proxy CIDRs, e.g. 130.211.0.0/22,35.191.0.0/16, to TRUSTED_PROXY_CIDRS).
+#     Do not set TRUSTED_PROXY_HOPS higher than the actual proxy count, or spoofed
+#     leftmost X-Forwarded-For entries will be trusted.
+TRUSTED_PROXY_CIDRS="${TRUSTED_PROXY_CIDRS:-169.254.0.0/16,10.0.0.0/8,127.0.0.0/8,::1/128}"
+TRUSTED_PROXY_HOPS="${TRUSTED_PROXY_HOPS:-0}"
+
+# Use '|' as gcloud's --set-env-vars delimiter (^|^) so commas inside TRUSTED_PROXY_CIDRS are preserved.
+ENV_VARS="GOOGLE_CLOUD_PROJECT=$PROJECT_ID|IMAGE_LOCATION=$IMAGE_LOCATION|VEO_LOCATION=$VEO_LOCATION|GENMEDIA_BUCKET=$GENMEDIA_BUCKET|FIRESTORE_DATABASE=$FIRESTORE_DATABASE|GEMINI_IMAGE=${GEMINI_IMAGE:-gemini-nano-banana-2.1}|VEO_MODEL=${VEO_MODEL:-veo-3.1-lite-generate-001}|TRUSTED_PROXY_CIDRS=$TRUSTED_PROXY_CIDRS|TRUSTED_PROXY_HOPS=$TRUSTED_PROXY_HOPS"
+
+if [ -n "$MAX_CONCURRENT_WEATHER" ]; then
+  ENV_VARS="$ENV_VARS|MAX_CONCURRENT_WEATHER=$MAX_CONCURRENT_WEATHER"
+fi
 
 if [ -z "$GOOGLE_MAPS_SECRET" ]; then
-  ENV_VARS="GOOGLE_MAPS_API_KEY=$GOOGLE_MAPS_API_KEY,$ENV_VARS"
+  ENV_VARS="GOOGLE_MAPS_API_KEY=$GOOGLE_MAPS_API_KEY|$ENV_VARS"
 fi
 
 ARGS=(
@@ -101,8 +125,9 @@ ARGS=(
   "--project" "$PROJECT_ID"
   "--region" "$REGION"
   "--max-instances" "$MAX_INSTANCES"
+  "--concurrency" "$CONCURRENCY"
   "--allow-unauthenticated"
-  "--set-env-vars" "$ENV_VARS"
+  "--set-env-vars" "^|^$ENV_VARS"
 )
 
 if [ -n "$GOOGLE_MAPS_SECRET" ]; then

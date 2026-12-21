@@ -32,12 +32,13 @@ func (m *MockMapService) GetCityLocation(ctx context.Context, city string) (stri
 
 type MockGenAI struct {
 	ImageBase64 string
+	AltText     string
 	VideoURI    string
 	Err         error
 }
 
-func (m *MockGenAI) GenerateImage(ctx context.Context, city string, extra string, mode int) (string, error) {
-	return m.ImageBase64, m.Err
+func (m *MockGenAI) GenerateImage(ctx context.Context, city string, extra string, mode int) (string, string, error) {
+	return m.ImageBase64, m.AltText, m.Err
 }
 func (m *MockGenAI) GenerateVideo(ctx context.Context, inputURI, prompt string) (string, error) {
 	return m.VideoURI, m.Err
@@ -238,7 +239,7 @@ type concurrentGenAI struct {
 	videoCalls atomic.Int32
 }
 
-func (g *concurrentGenAI) GenerateImage(ctx context.Context, city, extra string, mode int) (string, error) {
+func (g *concurrentGenAI) GenerateImage(ctx context.Context, city, extra string, mode int) (string, string, error) {
 	g.imageCalls.Add(1)
 	if g.onImageStart != nil {
 		g.onImageStart()
@@ -247,19 +248,19 @@ func (g *concurrentGenAI) GenerateImage(ctx context.Context, city, extra string,
 		select {
 		case <-g.imageGate:
 		case <-ctx.Done():
-			return "", ctx.Err()
+			return "", "", ctx.Err()
 		}
 	}
 	if g.imageDelay > 0 {
 		select {
 		case <-time.After(g.imageDelay):
 		case <-ctx.Done():
-			return "", ctx.Err()
+			return "", "", ctx.Err()
 		}
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	return g.imageBase64, g.imageErr
+	return g.imageBase64, "", g.imageErr
 }
 
 func (g *concurrentGenAI) GenerateVideo(ctx context.Context, inputURI, prompt string) (string, error) {
@@ -799,14 +800,15 @@ func (r *inMemoryLocationRepo) UpsertLocation(ctx context.Context, loc database.
 
 type countingGenAI struct {
 	ImageBase64 string
+	AltText     string
 	VideoURI    string
 	ImageCalls  int
 	VideoCalls  int
 }
 
-func (g *countingGenAI) GenerateImage(ctx context.Context, city, extra string, mode int) (string, error) {
+func (g *countingGenAI) GenerateImage(ctx context.Context, city, extra string, mode int) (string, string, error) {
 	g.ImageCalls++
-	return g.ImageBase64, nil
+	return g.ImageBase64, g.AltText, nil
 }
 
 func (g *countingGenAI) GenerateVideo(ctx context.Context, inputURI, prompt string) (string, error) {
@@ -966,4 +968,328 @@ func TestGetWeatherFlow_StaleNonPresetRefreshesCache(t *testing.T) {
 	if stored.VideoURL != "https://storage.googleapis.com/bucket/fresh.mp4" {
 		t.Errorf("stored VideoURL = %q, want fresh video URL", stored.VideoURL)
 	}
+}
+
+func TestGetWeatherFlow_AltTextCacheHitAndGeneration(t *testing.T) {
+	t.Run("cache hit propagates cached alt_text", func(t *testing.T) {
+		wantAlt := "Clear 75°F skies over a miniature Lisbon tramway."
+		locID := sanitizeID("Lisbon, Portugal")
+		repo := &inMemoryLocationRepo{
+			locs: map[string]database.Location{
+				locID: {
+					ID:          locID,
+					Name:        "Lisbon, Portugal",
+					ImageURL:    "https://storage.googleapis.com/bucket/lisbon.png",
+					AltText:     wantAlt,
+					LastUpdated: time.Now(),
+				},
+			},
+		}
+		svc := NewService(
+			&MockMapService{ResolvedCity: "Lisbon, Portugal"},
+			&MockGenAI{},
+			&MockStorage{},
+			repo,
+		)
+
+		var gotResp WeatherResponse
+		err := svc.GetWeatherFlow(t.Context(), "Lisbon", "", "", func(event, data string) {
+			if event == "result" {
+				_ = json.Unmarshal([]byte(data), &gotResp)
+			}
+		})
+		if err != nil {
+			t.Fatalf("GetWeatherFlow(cache hit) = %v, want nil", err)
+		}
+		if gotResp.AltText != wantAlt {
+			t.Errorf("cache hit AltText = %q, want %q", gotResp.AltText, wantAlt)
+		}
+	})
+
+	t.Run("new generation emits and persists alt_text", func(t *testing.T) {
+		wantAlt := "Light snow and 28°F in Reykjavik with miniature colorful rooftops."
+		repo := &inMemoryLocationRepo{locs: map[string]database.Location{}}
+		genai := &countingGenAI{
+			ImageBase64: "img-b64",
+			AltText:     wantAlt,
+			VideoURI:    "gs://bucket/reykjavik.mp4",
+		}
+		storage := &MockStorage{
+			PublicURL: "https://storage.googleapis.com/bucket/reykjavik.png",
+			GsURI:     "gs://bucket/reykjavik.png",
+		}
+		svc := NewService(&MockMapService{ResolvedCity: "Reykjavik, Iceland"}, genai, storage, repo)
+
+		var gotResp WeatherResponse
+		err := svc.GetWeatherFlow(t.Context(), "Reykjavik", "", "", func(event, data string) {
+			if event == "result" {
+				_ = json.Unmarshal([]byte(data), &gotResp)
+			}
+		})
+		if err != nil {
+			t.Fatalf("GetWeatherFlow(new gen) = %v, want nil", err)
+		}
+		if gotResp.AltText != wantAlt {
+			t.Errorf("SSE result AltText = %q, want %q", gotResp.AltText, wantAlt)
+		}
+		stored := repo.locs[sanitizeID("Reykjavik, Iceland")]
+		if stored.AltText != wantAlt {
+			t.Errorf("persisted Location.AltText = %q, want %q", stored.AltText, wantAlt)
+		}
+	})
+
+	t.Run("absent alt_text omits json key and still delivers image", func(t *testing.T) {
+		repo := &inMemoryLocationRepo{locs: map[string]database.Location{}}
+		genai := &countingGenAI{
+			ImageBase64: "img-b64",
+			AltText:     "",
+			VideoURI:    "gs://bucket/oslo.mp4",
+		}
+		storage := &MockStorage{
+			PublicURL: "https://storage.googleapis.com/bucket/oslo.png",
+			GsURI:     "gs://bucket/oslo.png",
+		}
+		svc := NewService(&MockMapService{ResolvedCity: "Oslo, Norway"}, genai, storage, repo)
+
+		var rawResult string
+		err := svc.GetWeatherFlow(t.Context(), "Oslo", "", "", func(event, data string) {
+			if event == "result" {
+				rawResult = data
+			}
+		})
+		if err != nil {
+			t.Fatalf("GetWeatherFlow(empty alt_text) = %v, want nil", err)
+		}
+		if strings.Contains(rawResult, "alt_text") {
+			t.Errorf("result JSON unexpectedly contains alt_text when empty: %s", rawResult)
+		}
+	})
+}
+
+type echoMapService struct{}
+
+func (e *echoMapService) GetReverseGeocoding(ctx context.Context, lat, lng float64) (string, error) {
+	return fmt.Sprintf("%.2f,%.2f", lat, lng), nil
+}
+
+func (e *echoMapService) GetCityLocation(ctx context.Context, city string) (string, float64, float64, error) {
+	return city, 0, 0, nil
+}
+
+func TestGetWeatherFlow_EnforcesMaxFlightsAndAllowsCoalescing(t *testing.T) {
+	imageStarted := make(chan string, 10)
+	imageGate := make(chan struct{})
+
+	genai := &concurrentGenAI{
+		imageBase64: "bounded-image",
+		videoURI:    "gs://bucket/bounded_video.mp4",
+		onImageStart: func() {
+			imageStarted <- "started"
+		},
+		imageGate: imageGate,
+	}
+	storage := &concurrentStorage{
+		gsURI:     "gs://bucket/bounded_image.png",
+		publicURL: "https://storage.googleapis.com/bucket/bounded_image.png",
+	}
+	db := &concurrentDB{}
+	svc := NewService(&echoMapService{}, genai, storage, db)
+	svc.SetMaxFlights(2)
+
+	errCh1 := make(chan error, 1)
+	errCh2 := make(chan error, 1)
+	go func() {
+		errCh1 <- svc.GetWeatherFlow(t.Context(), "City1", "", "", func(event, data string) {})
+	}()
+	go func() {
+		errCh2 <- svc.GetWeatherFlow(t.Context(), "City2", "", "", func(event, data string) {})
+	}()
+
+	// Wait until both flights have started GenerateImage.
+	for range 2 {
+		select {
+		case <-imageStarted:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for initial 2 flights to start")
+		}
+	}
+
+	// A 3rd distinct city must be rejected with ErrTooManyFlights and an SSE error event.
+	var thirdEvents []recordedEvent
+	err3 := svc.GetWeatherFlow(t.Context(), "City3", "", "", func(event, data string) {
+		thirdEvents = append(thirdEvents, recordedEvent{event: event, data: data})
+	})
+	if !errors.Is(err3, ErrTooManyFlights) {
+		t.Fatalf("3rd distinct city error = %v, want ErrTooManyFlights", err3)
+	}
+	if errMsg, ok := findEventData(thirdEvents, "error"); !ok || errMsg != "Server busy. Please try again shortly." {
+		t.Errorf("3rd distinct city error event = (%q, %v), want %q", errMsg, ok, "Server busy. Please try again shortly.")
+	}
+	if got := genai.imageCalls.Load(); got != 2 {
+		t.Errorf("GenerateImage calls while at cap = %d, want 2", got)
+	}
+
+	// A follower joining an already-active flight (City1) must still coalesce even at cap.
+	followerSubscribed := make(chan struct{})
+	var subOnce sync.Once
+	var followerEvents []recordedEvent
+	var followerMu sync.Mutex
+	followerDone := make(chan error, 1)
+	go func() {
+		followerDone <- svc.GetWeatherFlow(t.Context(), "City1", "", "", func(event, data string) {
+			followerMu.Lock()
+			followerEvents = append(followerEvents, recordedEvent{event: event, data: data})
+			followerMu.Unlock()
+			if event == "status" && strings.Contains(data, "City1") {
+				subOnce.Do(func() { close(followerSubscribed) })
+			}
+		})
+	}()
+
+	select {
+	case <-followerSubscribed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for City1 follower to coalesce at capacity")
+	}
+
+	// Unblock generation and verify all 3 active callers succeed with only 2 GenerateImage calls.
+	close(imageGate)
+
+	for name, ch := range map[string]chan error{"City1": errCh1, "City2": errCh2, "City1 follower": followerDone} {
+		if err := <-ch; err != nil {
+			t.Fatalf("%s returned error = %v, want nil", name, err)
+		}
+	}
+	if got := genai.imageCalls.Load(); got != 2 {
+		t.Errorf("GenerateImage calls after coalesced completion = %d, want 2", got)
+	}
+
+	followerMu.Lock()
+	fEvs := append([]recordedEvent(nil), followerEvents...)
+	followerMu.Unlock()
+	if _, ok := findEventData(fEvs, "result"); !ok {
+		t.Errorf("City1 follower missing result event; got %v", fEvs)
+	}
+
+	// Once active flights finish, City3 should succeed.
+	if err := svc.GetWeatherFlow(t.Context(), "City3", "", "", func(event, data string) {}); err != nil {
+		t.Fatalf("City3 after capacity freed error = %v, want nil", err)
+	}
+	if got := genai.imageCalls.Load(); got != 3 {
+		t.Errorf("GenerateImage calls after City3 retry = %d, want 3", got)
+	}
+}
+
+func TestGetWeatherFlow_CancelsOrphanedFlightWhenLastSubscriberDisconnects(t *testing.T) {
+	imageStarted := make(chan struct{})
+	imageCanceled := make(chan struct{})
+	var startOnce, cancelOnce sync.Once
+
+	genai := &orphanTrackingGenAI{
+		imageBase64: "oslo-image",
+		videoURI:    "gs://bucket/oslo_video.mp4",
+		onStart: func() {
+			startOnce.Do(func() { close(imageStarted) })
+		},
+		onCancel: func() {
+			cancelOnce.Do(func() { close(imageCanceled) })
+		},
+	}
+	storage := &concurrentStorage{
+		gsURI:     "gs://bucket/oslo_image.png",
+		publicURL: "https://storage.googleapis.com/bucket/oslo_image.png",
+	}
+	db := &concurrentDB{}
+	svc := NewService(&echoMapService{}, genai, storage, db)
+	svc.SetMaxFlights(1)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- svc.GetWeatherFlow(ctx, "Oslo", "", "", func(event, data string) {})
+	}()
+
+	select {
+	case <-imageStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for Oslo flight to start")
+	}
+
+	// Disconnect the sole subscriber.
+	cancel()
+	if err := <-errCh; !errors.Is(err, context.Canceled) {
+		t.Fatalf("caller error = %v, want context.Canceled", err)
+	}
+
+	// Verify the orphaned flight's context is canceled promptly.
+	select {
+	case <-imageCanceled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for orphaned GenerateImage to observe context cancellation")
+	}
+
+	// Wait briefly for finishFlight to clear activeFlights.
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		svc.mu.Lock()
+		active := svc.activeFlights
+		flightsLen := len(svc.flights)
+		svc.mu.Unlock()
+		if active == 0 && flightsLen == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("flight state not cleaned up after cancel: activeFlights=%d len(flights)=%d", active, flightsLen)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	if got := genai.videoCalls.Load(); got != 0 {
+		t.Errorf("GenerateVideo calls after orphaned cancel = %d, want 0", got)
+	}
+
+	// A subsequent request for Oslo must start a fresh flight and succeed.
+	genai.blockImage.Store(false)
+	var retryEvents []recordedEvent
+	if err := svc.GetWeatherFlow(t.Context(), "Oslo", "", "", func(event, data string) {
+		retryEvents = append(retryEvents, recordedEvent{event: event, data: data})
+	}); err != nil {
+		t.Fatalf("retry Oslo error = %v, want nil", err)
+	}
+	if _, ok := findEventData(retryEvents, "result"); !ok {
+		t.Errorf("retry Oslo missing result event; got %v", retryEvents)
+	}
+}
+
+type orphanTrackingGenAI struct {
+	imageBase64 string
+	videoURI    string
+	blockImage  atomic.Bool
+	onStart     func()
+	onCancel    func()
+	imageCalls  atomic.Int32
+	videoCalls  atomic.Int32
+}
+
+func (g *orphanTrackingGenAI) GenerateImage(ctx context.Context, city, extra string, mode int) (string, string, error) {
+	call := g.imageCalls.Add(1)
+	if call == 1 {
+		g.blockImage.Store(true)
+	}
+	if g.onStart != nil {
+		g.onStart()
+	}
+	if g.blockImage.Load() {
+		<-ctx.Done()
+		if g.onCancel != nil {
+			g.onCancel()
+		}
+		return "", "", ctx.Err()
+	}
+	return g.imageBase64, "", nil
+}
+
+func (g *orphanTrackingGenAI) GenerateVideo(ctx context.Context, inputURI, prompt string) (string, error) {
+	g.videoCalls.Add(1)
+	return g.videoURI, nil
 }

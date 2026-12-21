@@ -19,6 +19,7 @@ class WeatherProvider with ChangeNotifier {
   String? _imageBase64;
   Uint8List? _imageBytes;
   String? _imageUrl; // For presets
+  String? _altText;
   bool _isLoading = false;
   String? _error;
   String? _statusMessage;
@@ -33,6 +34,7 @@ class WeatherProvider with ChangeNotifier {
   String? get imageBase64 => _imageBase64;
   Uint8List? get imageBytes => _imageBytes;
   String? get imageUrl => _imageUrl;
+  String? get altText => _altText;
   bool get isLoading => _isLoading;
   String? get error => _error;
   String? get statusMessage => _statusMessage;
@@ -64,6 +66,7 @@ class WeatherProvider with ChangeNotifier {
     _city = p.name;
     _imageUrl = p.imageUrl;
     _videoUrl = p.videoUrl;
+    _altText = p.altText;
     _lastUpdated = p.lastUpdated;
     _imageBase64 = null; // Clear generated image
     _imageBytes = null;
@@ -130,6 +133,7 @@ class WeatherProvider with ChangeNotifier {
     _statusMessage = "Connecting...";
     _videoUrl = null;
     _imageUrl = null; // Clear preset image
+    _altText = null;
     _imageBase64 = null;
     _imageBytes = null;
     _isPresetLoaded = false;
@@ -227,6 +231,11 @@ class WeatherProvider with ChangeNotifier {
               : null;
           _imageBytes = decodedBytes;
           _imageUrl = jsonData['image_url']; // Null if missing
+          final rawAltText = jsonData['alt_text'] as String?;
+          final trimmedAltText = rawAltText?.trim();
+          _altText = (trimmedAltText != null && trimmedAltText.isNotEmpty)
+              ? trimmedAltText
+              : null;
           
           if (jsonData['last_updated'] != null) {
             _lastUpdated = DateTime.parse(jsonData['last_updated']);
@@ -240,6 +249,7 @@ class WeatherProvider with ChangeNotifier {
         } catch (e) {
           _imageBase64 = null;
           _imageBytes = null;
+          _altText = null;
           _error = "Failed to parse result";
           _isLoading = false;
           notifyListeners();
