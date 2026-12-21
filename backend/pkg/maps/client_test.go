@@ -1,17 +1,25 @@
 package maps
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"log"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"banana-weather/api"
 	"banana-weather/pkg/database"
 	"banana-weather/pkg/weather"
 
+	"github.com/go-chi/chi/v5"
 	gmaps "googlemaps.github.io/maps"
 )
 
@@ -654,5 +662,259 @@ func TestGetCityLocation_LeaderCancelDoesNotFailWaiter(t *testing.T) {
 	}
 	if geo.callCount() != 1 {
 		t.Errorf("upstream Geocode call count = %d, want 1", geo.callCount())
+	}
+}
+
+type syncedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+type offlineFailTransport struct {
+	err error
+}
+
+func (t offlineFailTransport) RoundTrip(*http.Request) (*http.Response, error) {
+	return nil, t.err
+}
+
+func TestSanitizeGeocodeError(t *testing.T) {
+	const canaryKey = "CANARY_MAPS_API_KEY_98765"
+	const canarySig = "CANARY_SIGNATURE_54321"
+
+	t.Run("nil error", func(t *testing.T) {
+		if got := sanitizeGeocodeError(nil); got != nil {
+			t.Fatalf("sanitizeGeocodeError(nil) = %v, want nil", got)
+		}
+	})
+
+	t.Run("non-url error returned unchanged", func(t *testing.T) {
+		orig := errors.New("maps: REQUEST_DENIED")
+		if got := sanitizeGeocodeError(orig); got != orig {
+			t.Fatalf("sanitizeGeocodeError(non-url) = %v, want %v", got, orig)
+		}
+	})
+
+	t.Run("direct url.Error redacts key and signature without mutating original", func(t *testing.T) {
+		rawURL := "https://maps.googleapis.com/maps/api/geocode/json?address=Denver&key=" + canaryKey + "&Signature=" + canarySig
+		orig := &url.Error{
+			Op:  "Get",
+			URL: rawURL,
+			Err: context.DeadlineExceeded,
+		}
+
+		got := sanitizeGeocodeError(orig)
+		if got == orig {
+			t.Fatal("sanitizeGeocodeError returned the same *url.Error pointer")
+		}
+		if orig.URL != rawURL {
+			t.Fatalf("original *url.Error was mutated: got %q, want %q", orig.URL, rawURL)
+		}
+		if strings.Contains(got.Error(), canaryKey) || strings.Contains(got.Error(), canarySig) {
+			t.Fatalf("sanitized error leaked secret: %q", got.Error())
+		}
+		if !strings.Contains(got.Error(), "address=Denver") {
+			t.Fatalf("sanitized error lost non-sensitive query param: %q", got.Error())
+		}
+		if !strings.Contains(got.Error(), "key=REDACTED") {
+			t.Fatalf("sanitized error missing redacted key marker: %q", got.Error())
+		}
+		if !errors.Is(got, context.DeadlineExceeded) {
+			t.Fatalf("errors.Is(got, context.DeadlineExceeded) = false, want true")
+		}
+		var urlErr *url.Error
+		if !errors.As(got, &urlErr) || urlErr.Op != "Get" {
+			t.Fatalf("errors.As(got, &urlErr) failed or Op mismatch: %+v", urlErr)
+		}
+	})
+
+	t.Run("wrapped url.Error preserves errors.Is for context.Canceled", func(t *testing.T) {
+		rawURL := "https://maps.googleapis.com/maps/api/geocode/json?latlng=37.77,-122.41&KEY=" + canaryKey
+		orig := &url.Error{
+			Op:  "Get",
+			URL: rawURL,
+			Err: context.Canceled,
+		}
+		wrapped := fmt.Errorf("maps request failed: %w", orig)
+
+		got := sanitizeGeocodeError(wrapped)
+		if orig.URL != rawURL {
+			t.Fatalf("original wrapped *url.Error was mutated: got %q, want %q", orig.URL, rawURL)
+		}
+		if strings.Contains(got.Error(), canaryKey) {
+			t.Fatalf("sanitized wrapped error leaked secret: %q", got.Error())
+		}
+		if !errors.Is(got, context.Canceled) {
+			t.Fatalf("errors.Is(got, context.Canceled) = false, want true")
+		}
+	})
+
+	t.Run("unparseable URL replaced with static placeholder", func(t *testing.T) {
+		cases := []string{
+			"https://maps.googleapis.com/\x7f?key=" + canaryKey,
+			"https://maps.googleapis.com/maps/api/geocode/json?key=" + canaryKey + "%ZZ",
+		}
+		for _, badURL := range cases {
+			orig := &url.Error{
+				Op:  "Get",
+				URL: badURL,
+				Err: errors.New("dial failed"),
+			}
+			got := sanitizeGeocodeError(orig)
+			if strings.Contains(got.Error(), canaryKey) {
+				t.Fatalf("sanitized unparseable URL leaked secret: %q", got.Error())
+			}
+			var urlErr *url.Error
+			if !errors.As(got, &urlErr) || urlErr.URL != redactedURLPlaceholder {
+				t.Fatalf("sanitized URL = %q, want %q", urlErr.URL, redactedURLPlaceholder)
+			}
+		}
+	})
+}
+
+func TestGeocodeTransportError_RedactsAPIKey(t *testing.T) {
+	const canaryKey = "CANARY_MAPS_API_KEY_98765"
+	errOfflineDial := errors.New("offline dial failure")
+
+	origTransport := http.DefaultTransport
+	t.Cleanup(func() { http.DefaultTransport = origTransport })
+
+	origLogOutput := log.Writer()
+	var logBuf syncedBuffer
+	log.SetOutput(&logBuf)
+	t.Cleanup(func() { log.SetOutput(origLogOutput) })
+
+	http.DefaultTransport = offlineFailTransport{err: errOfflineDial}
+	mapsSvc, err := NewService(canaryKey)
+	if err != nil {
+		t.Fatalf("NewService unexpected error: %v", err)
+	}
+
+	_, _, _, cityErr := mapsSvc.GetCityLocation(t.Context(), "TestCity")
+	if cityErr == nil {
+		t.Fatal("GetCityLocation expected transport error, got nil")
+	}
+	if strings.Contains(cityErr.Error(), canaryKey) {
+		t.Fatalf("GetCityLocation error leaked canary key: %v", cityErr)
+	}
+	if !errors.Is(cityErr, errOfflineDial) {
+		t.Fatalf("GetCityLocation error does not unwrap to underlying dial error: %v", cityErr)
+	}
+
+	_, revErr := mapsSvc.GetReverseGeocoding(t.Context(), 37.77, -122.41)
+	if revErr == nil {
+		t.Fatal("GetReverseGeocoding expected transport error, got nil")
+	}
+	if strings.Contains(revErr.Error(), canaryKey) {
+		t.Fatalf("GetReverseGeocoding error leaked canary key: %v", revErr)
+	}
+	if !errors.Is(revErr, errOfflineDial) {
+		t.Fatalf("GetReverseGeocoding error does not unwrap to underlying dial error: %v", revErr)
+	}
+
+	// Verify context.DeadlineExceeded unwrapping through real maps client.
+	http.DefaultTransport = offlineFailTransport{err: context.DeadlineExceeded}
+	timeoutSvc, err := NewService(canaryKey)
+	if err != nil {
+		t.Fatalf("NewService for timeout test unexpected error: %v", err)
+	}
+	_, _, _, timeoutErr := timeoutSvc.GetCityLocation(t.Context(), "TimeoutCity")
+	if timeoutErr == nil {
+		t.Fatal("GetCityLocation expected deadline exceeded error, got nil")
+	}
+	if strings.Contains(timeoutErr.Error(), canaryKey) {
+		t.Fatalf("GetCityLocation timeout error leaked canary key: %v", timeoutErr)
+	}
+	if !errors.Is(timeoutErr, context.DeadlineExceeded) {
+		t.Fatalf("GetCityLocation timeout error does not match context.DeadlineExceeded: %v", timeoutErr)
+	}
+
+	logs := logBuf.String()
+	if !strings.Contains(logs, "Geocoding failed:") {
+		t.Fatalf("expected logs to contain %q, got:\n%s", "Geocoding failed:", logs)
+	}
+	if !strings.Contains(logs, "Reverse geocoding failed:") {
+		t.Fatalf("expected logs to contain %q, got:\n%s", "Reverse geocoding failed:", logs)
+	}
+	if strings.Contains(logs, canaryKey) {
+		t.Fatalf("logs leaked canary API key:\n%s", logs)
+	}
+}
+
+func TestWeatherAPIRoutes_RedactsGeocodingAPIKeyInLogs(t *testing.T) {
+	const canaryKey = "CANARY_MAPS_API_KEY_98765"
+
+	origTransport := http.DefaultTransport
+	t.Cleanup(func() { http.DefaultTransport = origTransport })
+	http.DefaultTransport = offlineFailTransport{err: errors.New("dial tcp: offline")}
+
+	origLogOutput := log.Writer()
+	var logBuf syncedBuffer
+	log.SetOutput(&logBuf)
+	t.Cleanup(func() { log.SetOutput(origLogOutput) })
+
+	mapsSvc, err := NewService(canaryKey)
+	if err != nil {
+		t.Fatalf("NewService unexpected error: %v", err)
+	}
+
+	r := chi.NewRouter()
+	cleanup := api.MountAPIRoutes(r, &api.Handler{
+		Weather: &weather.Service{Maps: mapsSvc},
+	}, api.APIRouteOptions{
+		WeatherRatePerMin: 60,
+		WeatherRateBurst:  10,
+		PresetsRatePerMin: 60,
+		PresetsRateBurst:  10,
+	})
+	t.Cleanup(cleanup)
+
+	cityRec := httptest.NewRecorder()
+	cityReq := httptest.NewRequest(http.MethodGet, "/api/weather?city=TestCity", nil)
+	cityReq.RemoteAddr = "192.0.2.1:1234"
+	r.ServeHTTP(cityRec, cityReq)
+
+	coordRec := httptest.NewRecorder()
+	coordReq := httptest.NewRequest(http.MethodGet, "/api/weather?lat=37.77&lng=-122.41", nil)
+	coordReq.RemoteAddr = "192.0.2.1:1234"
+	r.ServeHTTP(coordRec, coordReq)
+
+	// Verify SSE responses stay generic and never leak the canary key.
+	if !strings.Contains(cityRec.Body.String(), "Failed to find city.") {
+		t.Fatalf("city SSE response missing generic error, got: %q", cityRec.Body.String())
+	}
+	if !strings.Contains(coordRec.Body.String(), "Failed to resolve location from coordinates.") {
+		t.Fatalf("coord SSE response missing generic error, got: %q", coordRec.Body.String())
+	}
+	if strings.Contains(cityRec.Body.String(), canaryKey) || strings.Contains(coordRec.Body.String(), canaryKey) {
+		t.Fatal("SSE response leaked canary API key")
+	}
+
+	logs := logBuf.String()
+	for _, want := range []string{
+		"Geocoding failed:",
+		"Reverse geocoding failed:",
+		"Error resolving location for city",
+		"Error reverse geocoding:",
+		"Weather flow finished with error:",
+	} {
+		if !strings.Contains(logs, want) {
+			t.Fatalf("expected logs to contain %q, got:\n%s", want, logs)
+		}
+	}
+	if strings.Contains(logs, canaryKey) {
+		t.Fatalf("logs leaked canary API key:\n%s", logs)
 	}
 }
