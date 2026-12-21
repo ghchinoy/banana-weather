@@ -219,7 +219,7 @@ func runRefresh(ctx context.Context, db *database.Client, id string, style int, 
 	}
 
 	log.Printf("Generating image for %q...", loc.CityQuery)
-	imgBytes, mimeType, err := genaiService.GenerateImage(ctx, loc.CityQuery, "", style)
+	imgBytes, mimeType, altText, err := genaiService.GenerateImage(ctx, loc.CityQuery, "", style)
 	if err != nil {
 		return fmt.Errorf("image generation failed: %w", err)
 	}
@@ -242,6 +242,7 @@ func runRefresh(ctx context.Context, db *database.Client, id string, style int, 
 
 	loc.ImageURL = publicImageURL
 	loc.VideoURL = publicVideoURL
+	loc.AltText = altText
 	loc.LastUpdated = time.Now()
 
 	if err := db.UpsertLocation(ctx, *loc); err != nil {

@@ -107,13 +107,17 @@ func normalizeImageMIMEType(mimeType string) string {
 	return trimmed
 }
 
+func buildImageGenerateConfig(model string) *genai.GenerateContentConfig {
+	return buildImageGenerateContentConfig(model, DefaultImageCompressionQuality)
+}
+
 func buildImageGenerateContentConfig(model string, compressionQuality int32) *genai.GenerateContentConfig {
 	quality := compressionQuality
 	if quality < 1 || quality > 100 {
 		quality = DefaultImageCompressionQuality
 	}
 	genCfg := &genai.GenerateContentConfig{
-		ResponseModalities: []string{"IMAGE"},
+		ResponseModalities: []string{"TEXT", "IMAGE"},
 		ImageConfig: &genai.ImageConfig{
 			AspectRatio:              "9:16",
 			OutputMIMEType:           DefaultImageOutputMIMEType,
@@ -131,9 +135,10 @@ func buildImageGenerateContentConfig(model string, compressionQuality int32) *ge
 	return genCfg
 }
 
-// GenerateImage generates a 9:16 image for the given city and returns raw image bytes and MIME type.
+// GenerateImage generates a 9:16 image and an optional concise plain-text alt description for the given city,
+// returning raw image bytes, MIME type, and alt text.
 // promptMode: 0=Random, 1=Classic, 2=Drink
-func (s *Service) GenerateImage(ctx context.Context, city string, extraContext string, promptMode int) ([]byte, string, error) {
+func (s *Service) GenerateImage(ctx context.Context, city string, extraContext string, promptMode int) ([]byte, string, string, error) {
 	// a clever prompt inspired by @dotey https://x.com/dotey/status/1993729800922341810?s=20
 	const basePromptTemplate = `Present a clear, 45° top-down view of a vertical (9:16) isometric miniature 3D cartoon scene, highlighting iconic landmarks centered in the composition to showcase precise and delicate modeling.
 
@@ -153,6 +158,8 @@ A close-up of a porcelain [DRINK] cup filled with [DRINK], subtly floating a det
 Miniature streets feature realistic, tiny vehicles moving seamlessly. With cinematic-quality lighting and depth-of-field blurring, the image creates a magical, dreamlike atmosphere. Exceptionally detailed and highly photorealistic, the scene achieves an 8K cinematic finish. 
 
 Display a prominent weather icon at the top-center, with the date (x-small text) and temperature range (medium text) beneath it. The city name (large text) is positioned directly above the weather icon. The weather information has no background and can subtly overlap with the buildings. The text should match the input city's native language. Please retrieve current weather conditions for the specified city before rendering.`
+
+	const altTextInstruction = `In addition to the image, return a concise plain-text alt description (1-2 sentences, no markdown or bullet points) naming the city, current temperature and weather condition, and the key visual elements of the miniature scene.`
 
 	var useSecondary bool
 	switch promptMode {
@@ -181,6 +188,7 @@ Display a prominent weather icon at the top-center, with the date (x-small text)
 	if extraContext != "" {
 		prompt += fmt.Sprintf("\n\nContext/Setting: %s", extraContext)
 	}
+	prompt += "\n\n" + altTextInstruction
 
 	model := s.imageModel
 	if model == "" {
@@ -194,22 +202,79 @@ Display a prominent weather icon at the top-center, with the date (x-small text)
 	resp, err := s.imageClient.Models.GenerateContent(ctx, model, genai.Text(prompt), genCfg)
 	if err != nil {
 		log.Printf("GenAI GenerateContent failed: %v", err)
-		return nil, "", fmt.Errorf("genai error: %w", err)
+		return nil, "", "", fmt.Errorf("genai error: %w", err)
 	}
 
 	if len(resp.Candidates) == 0 || resp.Candidates[0].Content == nil || len(resp.Candidates[0].Content.Parts) == 0 {
 		log.Printf("GenAI returned no candidates or parts")
-		return nil, "", fmt.Errorf("no content generated")
+		return nil, "", "", fmt.Errorf("no content generated")
 	}
 
-	imgBytes, mimeType := extractFinalImageBytes(resp.Candidates[0].Content.Parts)
+	parts := resp.Candidates[0].Content.Parts
+	imgBytes, mimeType := extractFinalImageBytes(parts)
 	if len(imgBytes) > 0 {
-		log.Printf("Image generated successfully. Bytes: %d, MIME: %s", len(imgBytes), mimeType)
-		return imgBytes, mimeType, nil
+		altText := extractAltText(parts)
+		log.Printf("Image generated successfully. Bytes: %d, MIME: %s, AltText len: %d", len(imgBytes), mimeType, len(altText))
+		return imgBytes, mimeType, altText, nil
 	}
 
 	log.Printf("No inline image data found in response")
-	return nil, "", fmt.Errorf("no image data found in response")
+	return nil, "", "", fmt.Errorf("no image data found in response")
+}
+
+const maxAltTextRunes = 360
+
+// extractAltText collects non-thought text parts from a candidate and returns a sanitized
+// single-line plain-text description suitable for assistive technology labels.
+func extractAltText(parts []*genai.Part) string {
+	var segments []string
+	for _, part := range parts {
+		if part == nil || part.Thought {
+			continue
+		}
+		text := strings.TrimSpace(part.Text)
+		if text == "" {
+			continue
+		}
+		segments = append(segments, text)
+	}
+	if len(segments) == 0 {
+		return ""
+	}
+	return sanitizeAltText(strings.Join(segments, " "))
+}
+
+func sanitizeAltText(raw string) string {
+	// Strip common markdown tokens if the model included any despite instructions.
+	s := strings.NewReplacer("**", "", "__", "", "`", "").Replace(raw)
+	lines := strings.Split(s, "\n")
+	var cleanedLines []string
+	for _, line := range lines {
+		line = strings.TrimSpace(line)
+		line = strings.TrimLeft(line, "#")
+		line = strings.TrimSpace(line)
+		for _, prefix := range []string{"- ", "* ", "• "} {
+			if strings.HasPrefix(line, prefix) {
+				line = strings.TrimSpace(strings.TrimPrefix(line, prefix))
+			}
+		}
+		if line != "" {
+			cleanedLines = append(cleanedLines, line)
+		}
+	}
+	s = strings.Join(strings.Fields(strings.Join(cleanedLines, " ")), " ")
+	s = strings.Trim(s, "\"'")
+	s = strings.TrimSpace(s)
+
+	runes := []rune(s)
+	if len(runes) > maxAltTextRunes {
+		truncated := string(runes[:maxAltTextRunes])
+		if idx := strings.LastIndex(truncated, " "); idx > maxAltTextRunes/2 {
+			truncated = truncated[:idx]
+		}
+		s = strings.TrimRight(truncated, " ,;:-") + "..."
+	}
+	return s
 }
 
 // extractFinalImageBytes selects the final non-thought image part from a candidate's parts

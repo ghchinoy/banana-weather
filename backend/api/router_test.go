@@ -50,7 +50,7 @@ func (g *blockingTrackingGenAI) updatePeak(cur int32) {
 	}
 }
 
-func (g *blockingTrackingGenAI) GenerateImage(ctx context.Context, city, extra string, mode int) ([]byte, string, error) {
+func (g *blockingTrackingGenAI) GenerateImage(ctx context.Context, city, extra string, mode int) ([]byte, string, string, error) {
 	g.total.Add(1)
 	cur := g.current.Add(1)
 	g.updatePeak(cur)
@@ -62,15 +62,15 @@ func (g *blockingTrackingGenAI) GenerateImage(ctx context.Context, city, extra s
 
 	if g.ignoreCtx {
 		<-g.releaseCh
-		return []byte("img-bytes"), "image/jpeg", nil
+		return []byte("img-bytes"), "image/jpeg", "", nil
 	}
 
 	select {
 	case <-ctx.Done():
 		g.canceled.Add(1)
-		return nil, "", ctx.Err()
+		return nil, "", "", ctx.Err()
 	case <-g.releaseCh:
-		return []byte("img-bytes"), "image/jpeg", nil
+		return []byte("img-bytes"), "image/jpeg", "", nil
 	}
 }
 
@@ -217,8 +217,8 @@ func TestMountAPIRoutes_FlightCapEnforcedEvenAfterClientDisconnects(t *testing.T
 	client := srv.Client()
 
 	// Start 2 flights and wait until both have entered GenerateImage before disconnecting the HTTP clients.
-	// This avoids racing client disconnects ahead of GenerateImage while still freeing the HTTP
-	// ConcurrencyLimit middleware slots while the 2 GenAI calls remain active.
+	// This avoids racing client disconnects ahead of GenerateImage while verifying that the service-level
+	// flight cap still rejects overflow flights while the 2 GenAI calls remain active.
 	var wg sync.WaitGroup
 	for i := 1; i <= 2; i++ {
 		wg.Add(1)
@@ -282,4 +282,140 @@ func TestMountAPIRoutes_FlightCapEnforcedEvenAfterClientDisconnects(t *testing.T
 	}
 
 	release()
+}
+
+func TestMountAPIRoutes_CachedAndCoalescedSucceedWhileFlightsSaturated(t *testing.T) {
+	const maxConcurrent = 2
+
+	genai := &blockingTrackingGenAI{
+		startedCh: make(chan string, 10),
+		releaseCh: make(chan struct{}),
+	}
+	var releaseOnce sync.Once
+	release := func() {
+		releaseOnce.Do(func() { close(genai.releaseCh) })
+	}
+	defer release()
+
+	repo := &memLocationRepo{
+		locs: map[string]database.Location{
+			"paris": {
+				ID:          "paris",
+				Name:        "Paris",
+				ImageURL:    "https://storage.googleapis.com/bucket/paris.png",
+				VideoURL:    "https://storage.googleapis.com/bucket/paris.mp4",
+				IsPreset:    true,
+				LastUpdated: time.Now(),
+			},
+		},
+	}
+
+	svc := weather.NewService(
+		&echoFakeMaps{},
+		genai,
+		&fakeStorage{publicURL: "http://storage/img.png", gsURI: "gs://bucket/img.png"},
+		repo,
+	)
+	h := &Handler{Weather: svc}
+
+	r := chi.NewRouter()
+	cleanup := MountAPIRoutes(r, h, APIRouteOptions{
+		WeatherRatePerMin:    600,
+		WeatherRateBurst:     50,
+		PresetsRatePerMin:    600,
+		PresetsRateBurst:     50,
+		MaxConcurrentWeather: maxConcurrent,
+	})
+	defer cleanup()
+
+	srv := httptest.NewServer(r)
+	defer srv.Close()
+	client := srv.Client()
+
+	// Saturate all maxConcurrent generation slots with distinct uncached cities.
+	var uncachedWG sync.WaitGroup
+	for i := 1; i <= maxConcurrent; i++ {
+		uncachedWG.Add(1)
+		go func(idx int) {
+			defer uncachedWG.Done()
+			resp, err := client.Get(fmt.Sprintf("%s/api/weather?city=Uncached%d", srv.URL, idx))
+			if err != nil {
+				t.Errorf("GET Uncached%d error: %v", idx, err)
+				return
+			}
+			_, _ = io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+		}(i)
+	}
+
+	for range maxConcurrent {
+		select {
+		case <-genai.startedCh:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for uncached flights to saturate capacity")
+		}
+	}
+
+	// 1. Cached preset request must succeed immediately with HTTP 200 (not 429).
+	cachedResp, err := client.Get(srv.URL + "/api/weather?city=Paris")
+	if err != nil {
+		t.Fatalf("GET Paris error: %v", err)
+	}
+	cachedBody, err := io.ReadAll(cachedResp.Body)
+	_ = cachedResp.Body.Close()
+	if err != nil {
+		t.Fatalf("ReadAll Paris error: %v", err)
+	}
+	if cachedResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET Paris status = %d, want 200", cachedResp.StatusCode)
+	}
+	cachedEvents := parseSSE(t, string(cachedBody))
+	if _, ok := firstEvent(cachedEvents, "result"); !ok {
+		t.Fatalf("GET Paris missing result event; events=%+v", cachedEvents)
+	}
+
+	// 2. A 3rd distinct uncached city must be rejected without starting a 3rd GenerateImage call.
+	overflowResp, err := client.Get(srv.URL + "/api/weather?city=OverflowCity")
+	if err != nil {
+		t.Fatalf("GET OverflowCity error: %v", err)
+	}
+	overflowBody, err := io.ReadAll(overflowResp.Body)
+	_ = overflowResp.Body.Close()
+	if err != nil {
+		t.Fatalf("ReadAll OverflowCity error: %v", err)
+	}
+	overflowEvents := parseSSE(t, string(overflowBody))
+	if errEv, ok := firstEvent(overflowEvents, "error"); !ok || errEv.data != "Server busy. Please try again shortly." {
+		t.Fatalf("OverflowCity error event = (%v, %q), want (true, %q)", ok, errEv.data, "Server busy. Please try again shortly.")
+	}
+
+	// 3. A follower coalescing onto an active uncached flight must still succeed at capacity.
+	followerDone := make(chan []sseEvent, 1)
+	go func() {
+		resp, err := client.Get(srv.URL + "/api/weather?city=Uncached1")
+		if err != nil {
+			t.Errorf("GET Uncached1 follower error: %v", err)
+			followerDone <- nil
+			return
+		}
+		body, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Errorf("GET Uncached1 follower status = %d, want 200", resp.StatusCode)
+		}
+		followerDone <- parseSSE(t, string(body))
+	}()
+
+	// Give the follower a brief moment to subscribe, then release generation flights.
+	time.Sleep(50 * time.Millisecond)
+	release()
+	uncachedWG.Wait()
+
+	followerEvents := <-followerDone
+	if _, ok := firstEvent(followerEvents, "result"); !ok {
+		t.Errorf("Uncached1 follower missing result event; events=%+v", followerEvents)
+	}
+	if total := genai.total.Load(); total != maxConcurrent {
+		t.Errorf("total GenerateImage calls = %d, want %d", total, maxConcurrent)
+	}
 }

@@ -412,5 +412,70 @@ void main() {
       await controller2.close();
       provider.dispose();
     });
+
+    test('parses alt_text from SSE result, loadPreset, and clears on fetchWeather',
+        () async {
+      final controller1 = StreamController<List<int>>();
+      final controller2 = StreamController<List<int>>();
+      int requestIndex = 0;
+
+      final provider = WeatherProvider(
+        clientFactory: () {
+          final ctrl = requestIndex == 0 ? controller1 : controller2;
+          requestIndex++;
+          return _sseMockClient(ctrl);
+        },
+      );
+
+      await provider.fetchWeather(city: 'San Francisco');
+      controller1.add(
+        utf8.encode(
+          'event: result\ndata: ${json.encode({
+            'city': 'San Francisco',
+            'image_base64': _validPngBase64,
+            'alt_text': 'Foggy 59°F in San Francisco with the miniature Golden Gate Bridge.',
+          })}\n\n',
+        ),
+      );
+      await Future<void>.delayed(Duration.zero);
+      expect(
+        provider.altText,
+        'Foggy 59°F in San Francisco with the miniature Golden Gate Bridge.',
+      );
+
+      provider.loadPreset(
+        Preset(
+          id: 'arrakis',
+          name: 'Arrakis',
+          imageUrl: 'https://example.com/arrakis.png',
+          videoUrl: 'https://example.com/arrakis.mp4',
+          altText: 'Scorching desert winds across miniature Arrakis dunes.',
+        ),
+      );
+      expect(
+        provider.altText,
+        'Scorching desert winds across miniature Arrakis dunes.',
+      );
+
+      // Starting a new weather fetch clears previous altText.
+      await provider.fetchWeather(city: 'Tokyo');
+      expect(provider.altText, isNull);
+
+      // Result without alt_text leaves altText null for fallback labeling.
+      controller2.add(
+        utf8.encode(
+          'event: result\ndata: ${json.encode({
+            'city': 'Tokyo',
+            'image_base64': _validPngBase64,
+          })}\n\n',
+        ),
+      );
+      await Future<void>.delayed(Duration.zero);
+      expect(provider.altText, isNull);
+
+      await controller1.close();
+      await controller2.close();
+      provider.dispose();
+    });
   });
 }

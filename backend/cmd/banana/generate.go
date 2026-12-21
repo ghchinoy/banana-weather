@@ -198,7 +198,7 @@ func runBatchMode(ctx context.Context, csvPath string, force bool, gs *genai.Ser
 		}
 
 		log.Printf("Processing [%d/%d]: %s (%s)", i, len(records)-1, pName, pID)
-		imgURL, vidURL, err := processPreset(ctx, gs, ss, pID, pCity, pCtx, 0)
+		imgURL, vidURL, altText, err := processPreset(ctx, gs, ss, pID, pCity, pCtx, 0)
 		if err != nil {
 			log.Printf("Error processing %s: %v", pID, err)
 			continue
@@ -211,6 +211,7 @@ func runBatchMode(ctx context.Context, csvPath string, force bool, gs *genai.Ser
 			CityQuery: pCity,
 			ImageURL:  imgURL,
 			VideoURL:  vidURL,
+			AltText:   altText,
 			IsPreset:  true,
 		}
 		if err := db.UpsertLocation(ctx, loc); err != nil {
@@ -246,7 +247,7 @@ func runSingleMode(ctx context.Context, cmd *cobra.Command, force bool, gs *gena
 		return nil
 	}
 
-	imgURL, vidURL, err := processPreset(ctx, gs, ss, id, city, ctxPrompt, style)
+	imgURL, vidURL, altText, err := processPreset(ctx, gs, ss, id, city, ctxPrompt, style)
 	if err != nil {
 		return err
 	}
@@ -257,6 +258,7 @@ func runSingleMode(ctx context.Context, cmd *cobra.Command, force bool, gs *gena
 		CityQuery: city,
 		ImageURL:  imgURL,
 		VideoURL:  vidURL,
+		AltText:   altText,
 		IsPreset:  true,
 	}
 	if err := db.UpsertLocation(ctx, loc); err != nil {
@@ -265,19 +267,19 @@ func runSingleMode(ctx context.Context, cmd *cobra.Command, force bool, gs *gena
 	return nil
 }
 
-func processPreset(ctx context.Context, gs *genai.Service, ss *storage.Service, id, city, promptCtx string, style int) (string, string, error) {
+func processPreset(ctx context.Context, gs *genai.Service, ss *storage.Service, id, city, promptCtx string, style int) (string, string, string, error) {
 	// 1. Generate Image
 	log.Printf("Generating image for %q (style: %d)...", city, style)
-	imgBytes, mimeType, err := gs.GenerateImage(ctx, city, promptCtx, style)
+	imgBytes, mimeType, altText, err := gs.GenerateImage(ctx, city, promptCtx, style)
 	if err != nil {
-		return "", "", fmt.Errorf("image gen failed: %w", err)
+		return "", "", "", fmt.Errorf("image gen failed: %w", err)
 	}
 
 	// 2. Upload Image
 	imgFileName := fmt.Sprintf("preset_%s_image_%d%s", id, time.Now().Unix(), genai.ImageExtensionForMIME(mimeType))
 	gsImageURI, publicImageURL, err := ss.UploadImage(ctx, imgBytes, imgFileName, mimeType)
 	if err != nil {
-		return "", "", fmt.Errorf("image upload failed: %w", err)
+		return "", "", "", fmt.Errorf("image upload failed: %w", err)
 	}
 	log.Printf("Image uploaded: %s", publicImageURL)
 
@@ -285,11 +287,11 @@ func processPreset(ctx context.Context, gs *genai.Service, ss *storage.Service, 
 	log.Printf("Generating video (Veo)...")
 	videoGsURI, err := gs.GenerateVideo(ctx, gsImageURI, mimeType, "")
 	if err != nil {
-		return "", "", fmt.Errorf("video gen failed: %w", err)
+		return "", "", "", fmt.Errorf("video gen failed: %w", err)
 	}
 
 	publicVideoURL := "https://storage.googleapis.com/" + strings.TrimPrefix(videoGsURI, "gs://")
 	log.Printf("Video generated: %s", publicVideoURL)
 
-	return publicImageURL, publicVideoURL, nil
+	return publicImageURL, publicVideoURL, altText, nil
 }

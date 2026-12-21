@@ -32,20 +32,21 @@ func (m *MockMapService) GetCityLocation(ctx context.Context, city string) (stri
 }
 
 type MockGenAI struct {
-	ImageBytes      []byte
-	ImageMIME       string
-	VideoURI        string
-	Err             error
-	LastVideoURI    string
-	LastVideoMIME   string
+	ImageBytes    []byte
+	ImageMIME     string
+	AltText       string
+	VideoURI      string
+	Err           error
+	LastVideoURI  string
+	LastVideoMIME string
 }
 
-func (m *MockGenAI) GenerateImage(ctx context.Context, city string, extra string, mode int) ([]byte, string, error) {
+func (m *MockGenAI) GenerateImage(ctx context.Context, city string, extra string, mode int) ([]byte, string, string, error) {
 	mime := m.ImageMIME
 	if mime == "" {
 		mime = "image/jpeg"
 	}
-	return m.ImageBytes, mime, m.Err
+	return m.ImageBytes, mime, m.AltText, m.Err
 }
 func (m *MockGenAI) GenerateVideo(ctx context.Context, inputURI, mimeType, prompt string) (string, error) {
 	m.LastVideoURI = inputURI
@@ -259,7 +260,7 @@ type concurrentGenAI struct {
 	videoCalls atomic.Int32
 }
 
-func (g *concurrentGenAI) GenerateImage(ctx context.Context, city, extra string, mode int) ([]byte, string, error) {
+func (g *concurrentGenAI) GenerateImage(ctx context.Context, city, extra string, mode int) ([]byte, string, string, error) {
 	g.imageCalls.Add(1)
 	if g.onImageStart != nil {
 		g.onImageStart()
@@ -268,14 +269,14 @@ func (g *concurrentGenAI) GenerateImage(ctx context.Context, city, extra string,
 		select {
 		case <-g.imageGate:
 		case <-ctx.Done():
-			return nil, "", ctx.Err()
+			return nil, "", "", ctx.Err()
 		}
 	}
 	if g.imageDelay > 0 {
 		select {
 		case <-time.After(g.imageDelay):
 		case <-ctx.Done():
-			return nil, "", ctx.Err()
+			return nil, "", "", ctx.Err()
 		}
 	}
 	g.mu.Lock()
@@ -284,7 +285,7 @@ func (g *concurrentGenAI) GenerateImage(ctx context.Context, city, extra string,
 	if mime == "" {
 		mime = "image/jpeg"
 	}
-	return g.imageBytes, mime, g.imageErr
+	return g.imageBytes, mime, "", g.imageErr
 }
 
 func (g *concurrentGenAI) GenerateVideo(ctx context.Context, inputURI, mimeType, prompt string) (string, error) {
@@ -829,18 +830,19 @@ func (r *inMemoryLocationRepo) UpsertLocation(ctx context.Context, loc database.
 type countingGenAI struct {
 	ImageBytes []byte
 	ImageMIME  string
+	AltText    string
 	VideoURI   string
 	ImageCalls int
 	VideoCalls int
 }
 
-func (g *countingGenAI) GenerateImage(ctx context.Context, city, extra string, mode int) ([]byte, string, error) {
+func (g *countingGenAI) GenerateImage(ctx context.Context, city, extra string, mode int) ([]byte, string, string, error) {
 	g.ImageCalls++
 	mime := g.ImageMIME
 	if mime == "" {
 		mime = "image/jpeg"
 	}
-	return g.ImageBytes, mime, nil
+	return g.ImageBytes, mime, g.AltText, nil
 }
 
 func (g *countingGenAI) GenerateVideo(ctx context.Context, inputURI, mimeType, prompt string) (string, error) {
@@ -1096,12 +1098,13 @@ func TestExecuteGenerationPipeline_GCSFirstOrderAndCompactFlightPayload(t *testi
 type recordingGenAI struct {
 	imageBytes []byte
 	imageMIME  string
+	altText    string
 	videoURI   string
 	onVideo    func(uri, mime string)
 }
 
-func (r *recordingGenAI) GenerateImage(ctx context.Context, city, extra string, mode int) ([]byte, string, error) {
-	return r.imageBytes, r.imageMIME, nil
+func (r *recordingGenAI) GenerateImage(ctx context.Context, city, extra string, mode int) ([]byte, string, string, error) {
+	return r.imageBytes, r.imageMIME, r.altText, nil
 }
 
 func (r *recordingGenAI) GenerateVideo(ctx context.Context, inputURI, mimeType, prompt string) (string, error) {
@@ -1187,6 +1190,102 @@ func TestExecuteGenerationPipeline_FallbackToBase64WhenUploadFails(t *testing.T)
 	if resp.ImageBase64 != wantB64 {
 		t.Errorf("result ImageBase64 = %q, want %q", resp.ImageBase64, wantB64)
 	}
+}
+
+func TestGetWeatherFlow_AltTextCacheHitAndGeneration(t *testing.T) {
+	t.Run("cache hit propagates cached alt_text", func(t *testing.T) {
+		wantAlt := "Clear 75°F skies over a miniature Lisbon tramway."
+		locID := sanitizeID("Lisbon, Portugal")
+		repo := &inMemoryLocationRepo{
+			locs: map[string]database.Location{
+				locID: {
+					ID:          locID,
+					Name:        "Lisbon, Portugal",
+					ImageURL:    "https://storage.googleapis.com/bucket/lisbon.png",
+					AltText:     wantAlt,
+					LastUpdated: time.Now(),
+				},
+			},
+		}
+		svc := NewService(
+			&MockMapService{ResolvedCity: "Lisbon, Portugal"},
+			&MockGenAI{},
+			&MockStorage{},
+			repo,
+		)
+
+		var gotResp WeatherResponse
+		err := svc.GetWeatherFlow(t.Context(), "Lisbon", "", "", func(event, data string) {
+			if event == "result" {
+				_ = json.Unmarshal([]byte(data), &gotResp)
+			}
+		})
+		if err != nil {
+			t.Fatalf("GetWeatherFlow(cache hit) = %v, want nil", err)
+		}
+		if gotResp.AltText != wantAlt {
+			t.Errorf("cache hit AltText = %q, want %q", gotResp.AltText, wantAlt)
+		}
+	})
+
+	t.Run("new generation emits and persists alt_text", func(t *testing.T) {
+		wantAlt := "Light snow and 28°F in Reykjavik with miniature colorful rooftops."
+		repo := &inMemoryLocationRepo{locs: map[string]database.Location{}}
+		genai := &countingGenAI{
+			ImageBytes: []byte("img-bytes"),
+			AltText:    wantAlt,
+			VideoURI:   "gs://bucket/reykjavik.mp4",
+		}
+		storage := &MockStorage{
+			PublicURL: "https://storage.googleapis.com/bucket/reykjavik.jpg",
+			GsURI:     "gs://bucket/reykjavik.jpg",
+		}
+		svc := NewService(&MockMapService{ResolvedCity: "Reykjavik, Iceland"}, genai, storage, repo)
+
+		var gotResp WeatherResponse
+		err := svc.GetWeatherFlow(t.Context(), "Reykjavik", "", "", func(event, data string) {
+			if event == "result" {
+				_ = json.Unmarshal([]byte(data), &gotResp)
+			}
+		})
+		if err != nil {
+			t.Fatalf("GetWeatherFlow(new gen) = %v, want nil", err)
+		}
+		if gotResp.AltText != wantAlt {
+			t.Errorf("SSE result AltText = %q, want %q", gotResp.AltText, wantAlt)
+		}
+		stored := repo.locs[sanitizeID("Reykjavik, Iceland")]
+		if stored.AltText != wantAlt {
+			t.Errorf("persisted Location.AltText = %q, want %q", stored.AltText, wantAlt)
+		}
+	})
+
+	t.Run("absent alt_text omits json key and still delivers image", func(t *testing.T) {
+		repo := &inMemoryLocationRepo{locs: map[string]database.Location{}}
+		genai := &countingGenAI{
+			ImageBytes: []byte("img-bytes"),
+			AltText:    "",
+			VideoURI:   "gs://bucket/oslo.mp4",
+		}
+		storage := &MockStorage{
+			PublicURL: "https://storage.googleapis.com/bucket/oslo.jpg",
+			GsURI:     "gs://bucket/oslo.jpg",
+		}
+		svc := NewService(&MockMapService{ResolvedCity: "Oslo, Norway"}, genai, storage, repo)
+
+		var rawResult string
+		err := svc.GetWeatherFlow(t.Context(), "Oslo", "", "", func(event, data string) {
+			if event == "result" {
+				rawResult = data
+			}
+		})
+		if err != nil {
+			t.Fatalf("GetWeatherFlow(empty alt_text) = %v, want nil", err)
+		}
+		if strings.Contains(rawResult, "alt_text") {
+			t.Errorf("result JSON unexpectedly contains alt_text when empty: %s", rawResult)
+		}
+	})
 }
 
 type echoMapService struct{}
@@ -1397,7 +1496,7 @@ type orphanTrackingGenAI struct {
 	videoCalls atomic.Int32
 }
 
-func (g *orphanTrackingGenAI) GenerateImage(ctx context.Context, city, extra string, mode int) ([]byte, string, error) {
+func (g *orphanTrackingGenAI) GenerateImage(ctx context.Context, city, extra string, mode int) ([]byte, string, string, error) {
 	call := g.imageCalls.Add(1)
 	if call == 1 {
 		g.blockImage.Store(true)
@@ -1410,13 +1509,13 @@ func (g *orphanTrackingGenAI) GenerateImage(ctx context.Context, city, extra str
 		if g.onCancel != nil {
 			g.onCancel()
 		}
-		return nil, "", ctx.Err()
+		return nil, "", "", ctx.Err()
 	}
 	mime := g.imageMIME
 	if mime == "" {
 		mime = "image/jpeg"
 	}
-	return g.imageBytes, mime, nil
+	return g.imageBytes, mime, "", nil
 }
 
 func (g *orphanTrackingGenAI) GenerateVideo(ctx context.Context, inputURI, mimeType, prompt string) (string, error) {
