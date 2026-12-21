@@ -3,6 +3,7 @@ package weather
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,6 +15,7 @@ import (
 	"time"
 
 	"banana-weather/pkg/database"
+	"banana-weather/pkg/genai"
 )
 
 // MapService defines the geocoding operations required by the weather orchestrator.
@@ -24,13 +26,13 @@ type MapService interface {
 
 // GenAIService defines the image and video generation operations required by the weather orchestrator.
 type GenAIService interface {
-	GenerateImage(ctx context.Context, city string, extraContext string, promptMode int) (string, string, error)
-	GenerateVideo(ctx context.Context, inputImageURI string, prompt string) (string, error)
+	GenerateImage(ctx context.Context, city string, extraContext string, promptMode int) ([]byte, string, string, error)
+	GenerateVideo(ctx context.Context, inputImageURI string, inputImageMIMEType string, prompt string) (string, error)
 }
 
 // StorageService defines the Cloud Storage upload operations required by the weather orchestrator.
 type StorageService interface {
-	UploadImage(ctx context.Context, base64Data string, fileName string) (string, string, error)
+	UploadImage(ctx context.Context, data []byte, fileName string, mimeType string) (string, string, error)
 }
 
 // LocationRepo defines the persistence operations required by the weather orchestrator.
@@ -537,7 +539,7 @@ func (s *Service) executeGenerationPipeline(ctx context.Context, locID, formatte
 
 	// Use formattedCity to ensure the AI gets the full context
 	// Defaulting to Random prompt style (0) for standard web flow
-	imgBase64, altText, err := s.GenAI.GenerateImage(ctx, formattedCity, "", 0)
+	imgBytes, mimeType, altText, err := s.GenAI.GenerateImage(ctx, formattedCity, "", 0)
 	if err != nil {
 		if errors.Is(err, context.Canceled) {
 			log.Printf("Weather flight canceled during image generation for %q", formattedCity)
@@ -547,34 +549,57 @@ func (s *Service) executeGenerationPipeline(ctx context.Context, locID, formatte
 		sendStatus("error", "Failed to generate image for location.")
 		return err
 	}
-	log.Printf("Successfully generated image for: %q", formattedCity)
+	log.Printf("Successfully generated image for: %q (%d bytes, %s)", formattedCity, len(imgBytes), mimeType)
 
-	// Send Image to Frontend immediately (Base64)
-	resp := WeatherResponse{
-		City:        formattedCity,
-		ImageBase64: imgBase64,
-		AltText:     altText,
-		LastUpdated: time.Now(),
-	}
-	jsonData, _ := json.Marshal(resp)
-	sendStatus("result", string(jsonData))
-
-	// Generate Video (If Storage is available)
+	// If Storage is unavailable, fall back to broadcasting base64 inline and skip video generation.
 	if s.Storage == nil {
-		log.Printf("Storage service not available, skipping video generation.")
+		log.Printf("Storage service not available, falling back to inline base64 and skipping video generation.")
+		resp := WeatherResponse{
+			City:        formattedCity,
+			ImageBase64: base64.StdEncoding.EncodeToString(imgBytes),
+			AltText:     altText,
+			LastUpdated: time.Now(),
+		}
+		jsonData, _ := json.Marshal(resp)
+		sendStatus("result", string(jsonData))
 		return nil
 	}
 
 	sendStatus("status", "Preparing for animation...")
 
-	// Upload Image
-	fileName := fmt.Sprintf("image_%d.png", time.Now().UnixNano())
-	gsURI, publicImageURL, err := s.Storage.UploadImage(ctx, imgBase64, fileName)
+	// Upload raw image bytes to GCS first so SSE broadcasts only a compact image_url.
+	fileName := fmt.Sprintf("image_%d%s", time.Now().UnixNano(), genai.ImageExtensionForMIME(mimeType))
+	gsURI, publicImageURL, err := s.Storage.UploadImage(ctx, imgBytes, fileName, mimeType)
 	if err != nil {
-		log.Printf("Failed to upload image for video gen: %v", err)
-		// We don't error out the user here, they have the image. just log it.
+		if errors.Is(err, context.Canceled) {
+			log.Printf("Weather flight canceled during image upload for %q", formattedCity)
+			return err
+		}
+		log.Printf("Failed to upload image to storage, falling back to inline base64: %v", err)
+		resp := WeatherResponse{
+			City:        formattedCity,
+			ImageBase64: base64.StdEncoding.EncodeToString(imgBytes),
+			AltText:     altText,
+			LastUpdated: time.Now(),
+		}
+		jsonData, _ := json.Marshal(resp)
+		sendStatus("result", string(jsonData))
 		return nil
 	}
+
+	// Release raw image bytes before broadcasting and entering the Veo polling loop.
+	imgBytes = nil
+
+	// Broadcast compact URL-only result event to frontend.
+	now := time.Now()
+	resp := WeatherResponse{
+		City:        formattedCity,
+		ImageURL:    publicImageURL,
+		AltText:     altText,
+		LastUpdated: now,
+	}
+	jsonData, _ := json.Marshal(resp)
+	sendStatus("result", string(jsonData))
 
 	// Upsert DB with Image URL (Partial Save)
 	currentLoc := database.Location{
@@ -584,7 +609,7 @@ func (s *Service) executeGenerationPipeline(ctx context.Context, locID, formatte
 		ImageURL:    publicImageURL,
 		AltText:     altText,
 		IsPreset:    false,
-		LastUpdated: time.Now(),
+		LastUpdated: now,
 	}
 	if allowCacheWrite {
 		if err := s.upsertCachedLocation(ctx, currentLoc); err != nil {
@@ -599,7 +624,7 @@ func (s *Service) executeGenerationPipeline(ctx context.Context, locID, formatte
 	sendStatus("status", "Animating (Veo 3.1)... this may take a minute.")
 
 	// Call Veo
-	videoGsURI, err := s.GenAI.GenerateVideo(ctx, gsURI, "")
+	videoGsURI, err := s.GenAI.GenerateVideo(ctx, gsURI, mimeType, "")
 	if err != nil {
 		if errors.Is(err, context.Canceled) {
 			log.Printf("Weather flight canceled during video generation for %q", formattedCity)

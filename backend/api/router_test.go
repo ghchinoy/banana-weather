@@ -50,7 +50,7 @@ func (g *blockingTrackingGenAI) updatePeak(cur int32) {
 	}
 }
 
-func (g *blockingTrackingGenAI) GenerateImage(ctx context.Context, city, extra string, mode int) (string, string, error) {
+func (g *blockingTrackingGenAI) GenerateImage(ctx context.Context, city, extra string, mode int) ([]byte, string, string, error) {
 	g.total.Add(1)
 	cur := g.current.Add(1)
 	g.updatePeak(cur)
@@ -62,19 +62,19 @@ func (g *blockingTrackingGenAI) GenerateImage(ctx context.Context, city, extra s
 
 	if g.ignoreCtx {
 		<-g.releaseCh
-		return "img-base64", "", nil
+		return []byte("img-bytes"), "image/jpeg", "", nil
 	}
 
 	select {
 	case <-ctx.Done():
 		g.canceled.Add(1)
-		return "", "", ctx.Err()
+		return nil, "", "", ctx.Err()
 	case <-g.releaseCh:
-		return "img-base64", "", nil
+		return []byte("img-bytes"), "image/jpeg", "", nil
 	}
 }
 
-func (g *blockingTrackingGenAI) GenerateVideo(ctx context.Context, inputURI, prompt string) (string, error) {
+func (g *blockingTrackingGenAI) GenerateVideo(ctx context.Context, inputURI, mimeType, prompt string) (string, error) {
 	return "gs://bucket/video.mp4", nil
 }
 
