@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path"
 	"path/filepath"
 	"strings"
 	"syscall"
@@ -65,20 +66,6 @@ func main() {
 		WeatherTimeout: cfg.WeatherHandlerTimeout,
 	}
 
-	r := chi.NewRouter()
-	r.Use(middleware.Logger)
-	r.Use(middleware.Recoverer)
-
-	// API Routes
-	cleanupAPI := api.MountAPIRoutes(r, handler, api.APIRouteOptions{
-		WeatherRatePerMin:    cfg.WeatherRatePerMin,
-		WeatherRateBurst:     cfg.WeatherRateBurst,
-		PresetsRatePerMin:    cfg.PresetsRatePerMin,
-		PresetsRateBurst:     cfg.PresetsRateBurst,
-		MaxConcurrentWeather: cfg.MaxConcurrentWeather,
-	})
-	defer cleanupAPI()
-
 	// Static Files (Frontend)
 	workDir, _ := os.Getwd()
 	filesDir := filepath.Join(workDir, "../frontend/build/web")
@@ -91,7 +78,14 @@ func main() {
 	}
 
 	log.Printf("Serving static files from: %s", filesDir)
-	FileServer(r, "/", http.Dir(filesDir))
+	r, cleanupAPI := newRouter(handler, api.APIRouteOptions{
+		WeatherRatePerMin:    cfg.WeatherRatePerMin,
+		WeatherRateBurst:     cfg.WeatherRateBurst,
+		PresetsRatePerMin:    cfg.PresetsRatePerMin,
+		PresetsRateBurst:     cfg.PresetsRateBurst,
+		MaxConcurrentWeather: cfg.MaxConcurrentWeather,
+	}, http.Dir(filesDir))
+	defer cleanupAPI()
 
 	srv := &http.Server{
 		Addr:              ":" + cfg.Port,
@@ -122,23 +116,110 @@ func main() {
 	}
 }
 
+var staticCompressibleContentTypes = []string{
+	"text/html",
+	"text/css",
+	"text/plain",
+	"text/javascript",
+	"application/javascript",
+	"application/x-javascript",
+	"application/json",
+	"image/svg+xml",
+	"application/wasm",
+}
+
+const (
+	staticNoCacheControl = "no-cache"
+	staticAssetCache     = "public, max-age=86400"
+)
+
+var noCacheStaticPaths = map[string]struct{}{
+	"/":                          {},
+	"/index.html":                {},
+	"/flutter_bootstrap.js":      {},
+	"/flutter_service_worker.js": {},
+	"/manifest.json":             {},
+	"/version.json":              {},
+}
+
+func newRouter(handler *api.Handler, apiOpts api.APIRouteOptions, staticRoot http.FileSystem) (chi.Router, func()) {
+	r := chi.NewRouter()
+	r.Use(middleware.Logger)
+	r.Use(middleware.Recoverer)
+
+	// API Routes stay outside compression middleware so /api/weather SSE streams flush immediately.
+	cleanupAPI := api.MountAPIRoutes(r, handler, apiOpts)
+
+	FileServer(r, "/", staticRoot)
+	return r, cleanupAPI
+}
+
+func staticCacheControl(reqPath string) (string, bool) {
+	cleaned := path.Clean("/" + reqPath)
+	if _, ok := noCacheStaticPaths[cleaned]; ok {
+		return staticNoCacheControl, true
+	}
+	return staticAssetCache, false
+}
+
+type cacheControlResponseWriter struct {
+	http.ResponseWriter
+	cacheControl string
+	isNoCache    bool
+	wroteHeader  bool
+}
+
+func (w *cacheControlResponseWriter) WriteHeader(statusCode int) {
+	if !w.wroteHeader {
+		w.wroteHeader = true
+		if (statusCode >= http.StatusOK && statusCode < http.StatusMultipleChoices) ||
+			statusCode == http.StatusNotModified ||
+			(w.isNoCache && statusCode >= http.StatusMultipleChoices && statusCode < http.StatusBadRequest) {
+			w.Header().Set("Cache-Control", w.cacheControl)
+		}
+	}
+	w.ResponseWriter.WriteHeader(statusCode)
+}
+
+func (w *cacheControlResponseWriter) Write(b []byte) (int, error) {
+	if !w.wroteHeader {
+		w.WriteHeader(http.StatusOK)
+	}
+	return w.ResponseWriter.Write(b)
+}
+
+func (w *cacheControlResponseWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
+}
+
 // FileServer conveniently sets up a http.FileServer handler to serve
-// static files from a http.FileSystem.
-func FileServer(r chi.Router, path string, root http.FileSystem) {
-	if strings.ContainsAny(path, "{}*") {
+// static files from a http.FileSystem with gzip compression and path-aware
+// Cache-Control headers.
+func FileServer(r chi.Router, routePath string, root http.FileSystem) {
+	if strings.ContainsAny(routePath, "{}*") {
 		panic("FileServer does not permit any URL parameters.")
 	}
 
-	if path != "/" && path[len(path)-1] != '/' {
-		r.Get(path, http.RedirectHandler(path+"/", 301).ServeHTTP)
-		path += "/"
+	if routePath != "/" && routePath[len(routePath)-1] != '/' {
+		r.Get(routePath, http.RedirectHandler(routePath+"/", 301).ServeHTTP)
+		routePath += "/"
 	}
-	path += "*"
+	routePath += "*"
 
-	r.Get(path, func(w http.ResponseWriter, r *http.Request) {
+	fileServer := http.FileServer(root)
+
+	r.With(middleware.Compress(5, staticCompressibleContentTypes...)).Get(routePath, func(w http.ResponseWriter, r *http.Request) {
 		rctx := chi.RouteContext(r.Context())
 		pathPrefix := strings.TrimSuffix(rctx.RoutePattern(), "/*")
-		fs := http.StripPrefix(pathPrefix, http.FileServer(root))
-		fs.ServeHTTP(w, r)
+		relPath := strings.TrimPrefix(r.URL.Path, pathPrefix)
+		cacheControl, isNoCache := staticCacheControl(relPath)
+
+		ccw := &cacheControlResponseWriter{
+			ResponseWriter: w,
+			cacheControl:   cacheControl,
+			isNoCache:      isNoCache,
+		}
+		fs := http.StripPrefix(pathPrefix, fileServer)
+		fs.ServeHTTP(ccw, r)
 	})
 }
