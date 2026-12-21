@@ -84,6 +84,8 @@ func main() {
 		PresetsRatePerMin:    cfg.PresetsRatePerMin,
 		PresetsRateBurst:     cfg.PresetsRateBurst,
 		MaxConcurrentWeather: cfg.MaxConcurrentWeather,
+		TrustedProxyCIDRs:    cfg.TrustedProxyCIDRs,
+		TrustedProxyHops:     cfg.TrustedProxyHops,
 	}, http.Dir(filesDir))
 	defer cleanupAPI()
 
