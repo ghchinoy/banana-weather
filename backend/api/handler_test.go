@@ -39,15 +39,16 @@ func (f *fakeMaps) GetCityLocation(ctx context.Context, city string) (string, fl
 
 type fakeGenAI struct {
 	imageBase64 string
+	altText     string
 	videoURI    string
 	err         error
 	imageCalls  int
 	videoCalls  int
 }
 
-func (f *fakeGenAI) GenerateImage(ctx context.Context, city, extra string, mode int) (string, error) {
+func (f *fakeGenAI) GenerateImage(ctx context.Context, city, extra string, mode int) (string, string, error) {
 	f.imageCalls++
-	return f.imageBase64, f.err
+	return f.imageBase64, f.altText, f.err
 }
 func (f *fakeGenAI) GenerateVideo(ctx context.Context, inputURI, prompt string) (string, error) {
 	f.videoCalls++
@@ -395,13 +396,13 @@ type slowGenAI struct {
 	imageCalls atomic.Int32
 }
 
-func (s *slowGenAI) GenerateImage(ctx context.Context, city, extra string, mode int) (string, error) {
+func (s *slowGenAI) GenerateImage(ctx context.Context, city, extra string, mode int) (string, string, error) {
 	s.imageCalls.Add(1)
 	select {
 	case <-time.After(s.delay):
-		return "base64data", nil
+		return "base64data", "", nil
 	case <-ctx.Done():
-		return "", ctx.Err()
+		return "", "", ctx.Err()
 	}
 }
 
@@ -588,5 +589,101 @@ func TestHandleGetWeather_StaleCuratedPreset_PreservesPreset(t *testing.T) {
 	}
 	if !stored.IsPreset || stored.Category != "Cities" {
 		t.Errorf("stored preset mutated: %+v", stored)
+	}
+}
+
+type fakePresetsRepo struct {
+	presets []database.Location
+	err     error
+}
+
+func (f *fakePresetsRepo) GetPresets(ctx context.Context) ([]database.Location, error) {
+	return f.presets, f.err
+}
+
+func TestHandleGetPresets_AltTextOptional(t *testing.T) {
+	h := &Handler{
+		DB: &fakePresetsRepo{
+			presets: []database.Location{
+				{
+					ID:       "sf",
+					Name:     "San Francisco",
+					ImageURL: "https://example.com/sf.png",
+					VideoURL: "https://example.com/sf.mp4",
+					AltText:  "Foggy 58°F in San Francisco with a miniature Golden Gate Bridge.",
+					IsPreset: true,
+				},
+				{
+					ID:       "arrakis",
+					Name:     "Arrakis",
+					ImageURL: "https://example.com/arrakis.png",
+					VideoURL: "https://example.com/arrakis.mp4",
+					IsPreset: true,
+				},
+			},
+		},
+	}
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/api/presets", nil)
+	h.HandleGetPresets(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/presets status = %d, want 200", rec.Code)
+	}
+
+	var raw []map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &raw); err != nil {
+		t.Fatalf("unmarshal presets JSON: %v", err)
+	}
+	if len(raw) != 2 {
+		t.Fatalf("len(presets) = %d, want 2", len(raw))
+	}
+	if got := raw[0]["alt_text"]; got != "Foggy 58°F in San Francisco with a miniature Golden Gate Bridge." {
+		t.Errorf("preset[0].alt_text = %v, want alt text string", got)
+	}
+	if _, exists := raw[1]["alt_text"]; exists {
+		t.Errorf("preset[1] unexpectedly included alt_text key: %v", raw[1]["alt_text"])
+	}
+}
+
+func TestHandleGetWeather_IncludesAltTextInSSEResult(t *testing.T) {
+	wantAlt := "Crisp 64°F and partly cloudy in Seattle with the miniature Space Needle."
+	genai := &fakeGenAI{
+		imageBase64: "imgbytes",
+		altText:     wantAlt,
+		videoURI:    "gs://bucket/seattle.mp4",
+	}
+	storage := &fakeStorage{
+		publicURL: "https://storage.googleapis.com/bucket/seattle.png",
+		gsURI:     "gs://bucket/seattle.png",
+	}
+	svc := weather.NewService(
+		&fakeMaps{resolvedCity: "Seattle, WA"},
+		genai,
+		storage,
+		&fakeDB{err: database.ErrNotFound},
+	)
+	h := &Handler{Weather: svc}
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/api/weather?city=Seattle", nil)
+	h.HandleGetWeather(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/weather status = %d, want 200", rec.Code)
+	}
+
+	events := parseSSE(t, rec.Body.String())
+	result, ok := firstEvent(events, "result")
+	if !ok {
+		t.Fatalf("missing result event in %v", eventNames(events))
+	}
+	var resp weather.WeatherResponse
+	if err := json.Unmarshal([]byte(result.data), &resp); err != nil {
+		t.Fatalf("invalid result JSON: %v", err)
+	}
+	if resp.AltText != wantAlt {
+		t.Errorf("result alt_text = %q, want %q", resp.AltText, wantAlt)
 	}
 }

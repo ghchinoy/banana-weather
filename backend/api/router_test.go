@@ -50,7 +50,7 @@ func (g *blockingTrackingGenAI) updatePeak(cur int32) {
 	}
 }
 
-func (g *blockingTrackingGenAI) GenerateImage(ctx context.Context, city, extra string, mode int) (string, error) {
+func (g *blockingTrackingGenAI) GenerateImage(ctx context.Context, city, extra string, mode int) (string, string, error) {
 	g.total.Add(1)
 	cur := g.current.Add(1)
 	g.updatePeak(cur)
@@ -62,15 +62,15 @@ func (g *blockingTrackingGenAI) GenerateImage(ctx context.Context, city, extra s
 
 	if g.ignoreCtx {
 		<-g.releaseCh
-		return "img-base64", nil
+		return "img-base64", "", nil
 	}
 
 	select {
 	case <-ctx.Done():
 		g.canceled.Add(1)
-		return "", ctx.Err()
+		return "", "", ctx.Err()
 	case <-g.releaseCh:
-		return "img-base64", nil
+		return "img-base64", "", nil
 	}
 }
 

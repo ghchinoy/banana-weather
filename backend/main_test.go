@@ -235,8 +235,8 @@ func (s *stubMaps) GetCityLocation(ctx context.Context, city string) (string, fl
 
 type stubGenAI struct{}
 
-func (s *stubGenAI) GenerateImage(ctx context.Context, city, extra string, mode int) (string, error) {
-	return "", nil
+func (s *stubGenAI) GenerateImage(ctx context.Context, city, extra string, mode int) (string, string, error) {
+	return "", "", nil
 }
 
 func (s *stubGenAI) GenerateVideo(ctx context.Context, inputURI, prompt string) (string, error) {
