@@ -1,12 +1,19 @@
 package api
 
 import (
+	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"banana-weather/pkg/database"
+
+	"github.com/go-chi/chi/v5"
 )
 
 func TestExtractClientIP(t *testing.T) {
@@ -27,10 +34,10 @@ func TestExtractClientIP(t *testing.T) {
 			want:       "2001:db8::1",
 		},
 		{
-			name:       "cloud run rightmost xff entry wins over spoofed left entry",
+			name:       "untrusted peer ignores spoofed xff by default",
 			remoteAddr: "10.0.0.1:8080",
 			xff:        "198.51.100.99, 203.0.113.42",
-			want:       "203.0.113.42",
+			want:       "10.0.0.1",
 		},
 		{
 			name:       "malformed xff falls back to valid remote addr",
@@ -42,6 +49,12 @@ func TestExtractClientIP(t *testing.T) {
 			name:       "ipv4-mapped ipv6 normalized",
 			remoteAddr: "[::ffff:192.0.2.7]:9000",
 			want:       "192.0.2.7",
+		},
+		{
+			name:       "unparseable remote addr returns unknown",
+			remoteAddr: "not-a-valid-addr",
+			xff:        "203.0.113.42",
+			want:       "unknown",
 		},
 	}
 
@@ -57,6 +70,201 @@ func TestExtractClientIP(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestExtractClientIPWithConfig(t *testing.T) {
+	mustPrefixes := func(cidrs ...string) []netip.Prefix {
+		out := make([]netip.Prefix, 0, len(cidrs))
+		for _, c := range cidrs {
+			out = append(out, netip.MustParsePrefix(c))
+		}
+		return out
+	}
+
+	tests := []struct {
+		name       string
+		remoteAddr string
+		xffHeaders []string
+		cfg        TrustedProxyConfig
+		want       string
+	}{
+		{
+			name:       "cloud run rightmost xff entry wins over spoofed left entry",
+			remoteAddr: "10.0.0.1:8080",
+			xffHeaders: []string{"198.51.100.99, 203.0.113.42"},
+			cfg:        TrustedProxyConfig{CIDRs: mustPrefixes("10.0.0.0/8")},
+			want:       "203.0.113.42",
+		},
+		{
+			name:       "multi-header xff rightmost proxy header wins over spoofed first header",
+			remoteAddr: "169.254.1.1:8080",
+			xffHeaders: []string{"203.0.113.1", "198.51.100.10"},
+			cfg:        TrustedProxyConfig{CIDRs: mustPrefixes("169.254.0.0/16")},
+			want:       "198.51.100.10",
+		},
+		{
+			name:       "multi-header xff with comma lists scans all headers right-to-left",
+			remoteAddr: "10.0.0.1:8080",
+			xffHeaders: []string{"198.51.100.1, 203.0.113.5", "10.0.0.2"},
+			cfg:        TrustedProxyConfig{CIDRs: mustPrefixes("10.0.0.0/8")},
+			want:       "203.0.113.5",
+		},
+		{
+			name:       "untrusted remote addr ignores single and multiple xff headers",
+			remoteAddr: "127.0.0.1:54321",
+			xffHeaders: []string{"203.0.113.10", "198.51.100.10"},
+			cfg:        TrustedProxyConfig{CIDRs: mustPrefixes("10.0.0.0/8")},
+			want:       "127.0.0.1",
+		},
+		{
+			name:       "empty trusted proxy cidrs ignores xff",
+			remoteAddr: "10.0.0.1:8080",
+			xffHeaders: []string{"203.0.113.42"},
+			cfg:        TrustedProxyConfig{},
+			want:       "10.0.0.1",
+		},
+		{
+			name:       "trusted proxy cidr skips intermediate trusted proxy hops",
+			remoteAddr: "10.0.0.1:8080",
+			xffHeaders: []string{"198.51.100.99, 203.0.113.42, 35.191.1.5"},
+			cfg:        TrustedProxyConfig{CIDRs: mustPrefixes("10.0.0.0/8", "35.191.0.0/16")},
+			want:       "203.0.113.42",
+		},
+		{
+			name:       "configurable hop count skips gclb hop",
+			remoteAddr: "169.254.1.1:8080",
+			xffHeaders: []string{"198.51.100.99, 203.0.113.42, 34.120.0.1"},
+			cfg:        TrustedProxyConfig{CIDRs: mustPrefixes("169.254.0.0/16"), Hops: 1},
+			want:       "203.0.113.42",
+		},
+		{
+			name:       "configurable hop count across multiple xff headers",
+			remoteAddr: "169.254.1.1:8080",
+			xffHeaders: []string{"198.51.100.99, 203.0.113.42", "34.120.0.1"},
+			cfg:        TrustedProxyConfig{CIDRs: mustPrefixes("169.254.0.0/16"), Hops: 1},
+			want:       "203.0.113.42",
+		},
+		{
+			name:       "all xff entries trusted falls back to remote addr",
+			remoteAddr: "10.0.0.1:8080",
+			xffHeaders: []string{"10.0.0.3, 10.0.0.2"},
+			cfg:        TrustedProxyConfig{CIDRs: mustPrefixes("10.0.0.0/8")},
+			want:       "10.0.0.1",
+		},
+		{
+			name:       "hops exceeds xff entries falls back to remote addr",
+			remoteAddr: "10.0.0.1:8080",
+			xffHeaders: []string{"203.0.113.42, 34.120.0.1"},
+			cfg:        TrustedProxyConfig{CIDRs: mustPrefixes("10.0.0.0/8"), Hops: 2},
+			want:       "10.0.0.1",
+		},
+		{
+			name:       "ipv4-mapped ipv6 remote addr and xff normalized",
+			remoteAddr: "[::ffff:10.0.0.1]:8080",
+			xffHeaders: []string{"::ffff:203.0.113.7"},
+			cfg:        TrustedProxyConfig{CIDRs: mustPrefixes("10.0.0.0/8")},
+			want:       "203.0.113.7",
+		},
+		{
+			name:       "malformed xff from trusted proxy falls back to remote addr",
+			remoteAddr: "10.0.0.1:8080",
+			xffHeaders: []string{"not-an-ip, also-bad"},
+			cfg:        TrustedProxyConfig{CIDRs: mustPrefixes("10.0.0.0/8")},
+			want:       "10.0.0.1",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "/api/weather", nil)
+			req.RemoteAddr = tc.remoteAddr
+			for _, h := range tc.xffHeaders {
+				req.Header.Add("X-Forwarded-For", h)
+			}
+			if got := ExtractClientIPWithConfig(req, tc.cfg); got != tc.want {
+				t.Errorf("ExtractClientIPWithConfig(remote=%q, xff=%v, cfg=%+v) = %q, want %q", tc.remoteAddr, tc.xffHeaders, tc.cfg, got, tc.want)
+			}
+		})
+	}
+}
+
+type stubPresetsRepo struct{}
+
+func (stubPresetsRepo) GetPresets(context.Context) ([]database.Location, error) {
+	return []database.Location{}, nil
+}
+
+func TestMountAPIRoutes_EnforcesRateLimitAgainstXFFSpoofing(t *testing.T) {
+	h := &Handler{DB: stubPresetsRepo{}}
+
+	t.Run("dual XFF headers from trusted proxy rate-limited by rightmost client IP", func(t *testing.T) {
+		r := chi.NewRouter()
+		cleanup := MountAPIRoutes(r, h, APIRouteOptions{
+			WeatherRatePerMin:    6,
+			WeatherRateBurst:     2,
+			PresetsRatePerMin:    6,
+			PresetsRateBurst:     2,
+			MaxConcurrentWeather: 10,
+			TrustedProxyCIDRs:    []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8")},
+		})
+		defer cleanup()
+
+		okCount := 0
+		tooManyCount := 0
+		for i := range 5 {
+			req := httptest.NewRequest(http.MethodGet, "/api/presets", nil)
+			req.RemoteAddr = "10.0.0.1:8080"
+			req.Header.Add("X-Forwarded-For", fmt.Sprintf("203.0.113.%d", i+1))
+			req.Header.Add("X-Forwarded-For", "198.51.100.10")
+			rec := httptest.NewRecorder()
+			r.ServeHTTP(rec, req)
+			switch rec.Code {
+			case http.StatusOK:
+				okCount++
+			case http.StatusTooManyRequests:
+				tooManyCount++
+			default:
+				t.Fatalf("request %d unexpected status = %d", i+1, rec.Code)
+			}
+		}
+		if okCount > 2 || tooManyCount < 3 {
+			t.Errorf("dual XFF headers: got %d HTTP 200 and %d HTTP 429, want <=2 200 and >=3 429", okCount, tooManyCount)
+		}
+	})
+
+	t.Run("direct untrusted peer rotating XFF header rate-limited by RemoteAddr", func(t *testing.T) {
+		r := chi.NewRouter()
+		cleanup := MountAPIRoutes(r, h, APIRouteOptions{
+			WeatherRatePerMin:    6,
+			WeatherRateBurst:     2,
+			PresetsRatePerMin:    6,
+			PresetsRateBurst:     2,
+			MaxConcurrentWeather: 10,
+			TrustedProxyCIDRs:    []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8")},
+		})
+		defer cleanup()
+
+		okCount := 0
+		tooManyCount := 0
+		for i := range 5 {
+			req := httptest.NewRequest(http.MethodGet, "/api/presets", nil)
+			req.RemoteAddr = "127.0.0.1:54321"
+			req.Header.Add("X-Forwarded-For", fmt.Sprintf("203.0.113.%d", 10+i))
+			rec := httptest.NewRecorder()
+			r.ServeHTTP(rec, req)
+			switch rec.Code {
+			case http.StatusOK:
+				okCount++
+			case http.StatusTooManyRequests:
+				tooManyCount++
+			default:
+				t.Fatalf("request %d unexpected status = %d", i+1, rec.Code)
+			}
+		}
+		if okCount > 2 || tooManyCount < 3 {
+			t.Errorf("direct untrusted peer: got %d HTTP 200 and %d HTTP 429, want <=2 200 and >=3 429", okCount, tooManyCount)
+		}
+	})
 }
 
 func TestIPRateLimiter_BurstEvictionAndTTL(t *testing.T) {

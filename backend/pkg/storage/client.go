@@ -3,7 +3,6 @@ package storage
 
 import (
 	"context"
-	"encoding/base64"
 	"fmt"
 	"io"
 	"log"
@@ -48,35 +47,19 @@ func (s *Service) ReadObject(ctx context.Context, fileName string) ([]byte, erro
 	return io.ReadAll(r)
 }
 
-// UploadImage uploads a base64 image to GCS and returns (gsURI, publicURL).
-func (s *Service) UploadImage(ctx context.Context, imageBase64 string, fileName string) (string, string, error) {
-	data, err := base64.StdEncoding.DecodeString(imageBase64)
+// UploadImage uploads raw image bytes to GCS with the specified MIME type and returns (gsURI, publicURL).
+func (s *Service) UploadImage(ctx context.Context, data []byte, fileName string, mimeType string) (string, string, error) {
+	if mimeType == "" {
+		mimeType = "image/png"
+	}
+
+	publicURL, err := s.UploadBytes(ctx, data, fileName, mimeType)
 	if err != nil {
-		return "", "", fmt.Errorf("invalid base64: %w", err)
-	}
-	// Reuse UploadBytes logic?
-	// Let's keep it distinct for now or refactor.
-	// To avoid duplication, let's just call UploadBytes.
-	// But UploadBytes returns one URL. UploadImage returns TWO (gsURI for Veo, Public for Frontend).
-	// We need gsURI for Veo.
-
-	// Inline implementation for Image (returns GS URI)
-	bucket := s.client.Bucket(s.bucketName)
-	obj := bucket.Object(fileName)
-
-	w := obj.NewWriter(ctx)
-	w.ContentType = "image/png"
-	if _, err := w.Write(data); err != nil {
-		return "", "", fmt.Errorf("failed to write to bucket: %w", err)
-	}
-	if err := w.Close(); err != nil {
-		return "", "", fmt.Errorf("failed to close writer: %w", err)
+		return "", "", err
 	}
 
 	gsURI := fmt.Sprintf("gs://%s/%s", s.bucketName, fileName)
-	publicURL := fmt.Sprintf("https://storage.googleapis.com/%s/%s", s.bucketName, fileName)
-
-	log.Printf("Uploaded %s to %s", fileName, gsURI)
+	log.Printf("Uploaded %s (%s) to %s", fileName, mimeType, gsURI)
 	return gsURI, publicURL, nil
 }
 

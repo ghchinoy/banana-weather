@@ -3,6 +3,7 @@ package weather
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,6 +15,7 @@ import (
 	"time"
 
 	"banana-weather/pkg/database"
+	"banana-weather/pkg/genai"
 )
 
 // MapService defines the geocoding operations required by the weather orchestrator.
@@ -24,13 +26,13 @@ type MapService interface {
 
 // GenAIService defines the image and video generation operations required by the weather orchestrator.
 type GenAIService interface {
-	GenerateImage(ctx context.Context, city string, extraContext string, promptMode int) (string, error)
-	GenerateVideo(ctx context.Context, inputImageURI string, prompt string) (string, error)
+	GenerateImage(ctx context.Context, city string, extraContext string, promptMode int) ([]byte, string, string, error)
+	GenerateVideo(ctx context.Context, inputImageURI string, inputImageMIMEType string, prompt string) (string, error)
 }
 
 // StorageService defines the Cloud Storage upload operations required by the weather orchestrator.
 type StorageService interface {
-	UploadImage(ctx context.Context, base64Data string, fileName string) (string, string, error)
+	UploadImage(ctx context.Context, data []byte, fileName string, mimeType string) (string, string, error)
 }
 
 // LocationRepo defines the persistence operations required by the weather orchestrator.
@@ -44,6 +46,10 @@ type LocationRepo interface {
 type cacheUpserter interface {
 	UpsertCachedLocation(ctx context.Context, loc database.Location) error
 }
+
+// ErrTooManyFlights is returned when starting a new cache-miss weather flight
+// would exceed the configured maximum number of concurrent active flights.
+var ErrTooManyFlights = errors.New("too many concurrent weather flights")
 
 const (
 	defaultFlightTimeout       = 5 * time.Minute
@@ -73,14 +79,16 @@ type weatherFlight struct {
 	errorMsg      string
 	hasError      bool
 
-	done bool
-	err  error
+	done   bool
+	err    error
+	cancel context.CancelFunc
 
 	subscribers map[*flightSubscriber]struct{}
 }
 
-func newWeatherFlight() *weatherFlight {
+func newWeatherFlight(cancel context.CancelFunc) *weatherFlight {
 	return &weatherFlight{
+		cancel:      cancel,
 		subscribers: make(map[*flightSubscriber]struct{}),
 	}
 }
@@ -114,10 +122,20 @@ func (f *weatherFlight) subscribe() (*flightSubscriber, []flightEvent) {
 	return sub, replay
 }
 
-func (f *weatherFlight) unsubscribe(sub *flightSubscriber) {
+func (f *weatherFlight) unsubscribe(sub *flightSubscriber) bool {
 	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.done {
+		return false
+	}
 	delete(f.subscribers, sub)
-	f.mu.Unlock()
+	if len(f.subscribers) == 0 {
+		if f.cancel != nil {
+			f.cancel()
+		}
+		return true
+	}
+	return false
 }
 
 func (f *weatherFlight) broadcast(event, data string) {
@@ -187,6 +205,8 @@ type Service struct {
 
 	mu            sync.Mutex
 	flights       map[string]*weatherFlight
+	activeFlights int
+	maxFlights    int
 	flightTimeout time.Duration
 }
 
@@ -202,11 +222,27 @@ func NewService(m MapService, g GenAIService, s StorageService, db LocationRepo)
 	}
 }
 
+// SetMaxFlights configures the maximum number of concurrent active generation flights.
+// Values <= 0 disable the cap (unlimited).
+func (s *Service) SetMaxFlights(max int) {
+	s.mu.Lock()
+	s.maxFlights = max
+	s.mu.Unlock()
+}
+
+// MaxFlights returns the configured maximum number of concurrent active flights (<= 0 means unlimited).
+func (s *Service) MaxFlights() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.maxFlights
+}
+
 // WeatherResponse mirrors the JSON response expected by the frontend.
 type WeatherResponse struct {
 	City        string    `json:"city"`
 	ImageBase64 string    `json:"image_base64,omitempty"`
 	ImageURL    string    `json:"image_url,omitempty"`
+	AltText     string    `json:"alt_text,omitempty"`
 	LastUpdated time.Time `json:"last_updated"`
 }
 
@@ -298,7 +334,7 @@ func (s *Service) GetWeatherFlow(ctx context.Context, cityQuery, latStr, lngStr 
 	// joining after partial image persistence still receive the in-flight video event.
 	locID := sanitizeID(formattedCity)
 	if f, sub, replay := s.subscribeActiveFlight(locID); f != nil {
-		return s.streamFlight(ctx, f, sub, replay, sendStatus)
+		return s.streamFlight(ctx, locID, f, sub, replay, sendStatus)
 	}
 
 	// 3. Cache Check
@@ -316,6 +352,7 @@ func (s *Service) GetWeatherFlow(ctx context.Context, cityQuery, latStr, lngStr 
 			resp := WeatherResponse{
 				City:        formattedCity,
 				ImageURL:    cachedLoc.ImageURL,
+				AltText:     cachedLoc.AltText,
 				LastUpdated: cachedLoc.LastUpdated,
 			}
 			jsonData, _ := json.Marshal(resp)
@@ -340,11 +377,17 @@ func (s *Service) GetWeatherFlow(ctx context.Context, cityQuery, latStr, lngStr 
 	}
 
 	// 4. Coalesce concurrent cache misses into a single shared flight per locID.
-	f, sub, replay, isLeader := s.getOrStartFlight(locID)
-	if isLeader {
-		go s.runFlight(locID, formattedCity, allowCacheWrite, f)
+	f, sub, replay, flightCtx, isLeader, err := s.getOrStartFlight(locID)
+	if err != nil {
+		if errors.Is(err, ErrTooManyFlights) {
+			sendStatus("error", "Server busy. Please try again shortly.")
+		}
+		return err
 	}
-	return s.streamFlight(ctx, f, sub, replay, sendStatus)
+	if isLeader {
+		go s.runFlight(flightCtx, locID, formattedCity, allowCacheWrite, f)
+	}
+	return s.streamFlight(ctx, locID, f, sub, replay, sendStatus)
 }
 
 func (s *Service) subscribeActiveFlight(locID string) (*weatherFlight, *flightSubscriber, []flightEvent) {
@@ -359,7 +402,7 @@ func (s *Service) subscribeActiveFlight(locID string) (*weatherFlight, *flightSu
 	return f, sub, replay
 }
 
-func (s *Service) getOrStartFlight(locID string) (*weatherFlight, *flightSubscriber, []flightEvent, bool) {
+func (s *Service) getOrStartFlight(locID string) (*weatherFlight, *flightSubscriber, []flightEvent, context.Context, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -368,13 +411,32 @@ func (s *Service) getOrStartFlight(locID string) (*weatherFlight, *flightSubscri
 	}
 	if f := s.flights[locID]; f != nil {
 		sub, replay := f.subscribe()
-		return f, sub, replay, false
+		return f, sub, replay, nil, false, nil
+	}
+	if s.maxFlights > 0 && s.activeFlights >= s.maxFlights {
+		return nil, nil, nil, nil, false, ErrTooManyFlights
 	}
 
-	f := newWeatherFlight()
+	timeout := s.flightTimeout
+	if timeout <= 0 {
+		timeout = defaultFlightTimeout
+	}
+	flightCtx, cancel := context.WithTimeout(context.Background(), timeout)
+
+	f := newWeatherFlight(cancel)
 	s.flights[locID] = f
+	s.activeFlights++
 	sub, replay := f.subscribe()
-	return f, sub, replay, true
+	return f, sub, replay, flightCtx, true, nil
+}
+
+func (s *Service) unsubscribeFlight(locID string, f *weatherFlight, sub *flightSubscriber) {
+	s.mu.Lock()
+	orphaned := f.unsubscribe(sub)
+	if orphaned && s.flights[locID] == f {
+		delete(s.flights, locID)
+	}
+	s.mu.Unlock()
 }
 
 func (s *Service) finishFlight(locID string, f *weatherFlight, err error) {
@@ -382,18 +444,16 @@ func (s *Service) finishFlight(locID string, f *weatherFlight, err error) {
 	if s.flights[locID] == f {
 		delete(s.flights, locID)
 	}
+	s.activeFlights--
 	s.mu.Unlock()
 
 	f.finish(err)
 }
 
-func (s *Service) runFlight(locID, formattedCity string, allowCacheWrite bool, f *weatherFlight) {
-	timeout := s.flightTimeout
-	if timeout <= 0 {
-		timeout = defaultFlightTimeout
+func (s *Service) runFlight(flightCtx context.Context, locID, formattedCity string, allowCacheWrite bool, f *weatherFlight) {
+	if f.cancel != nil {
+		defer f.cancel()
 	}
-	flightCtx, cancel := context.WithTimeout(context.Background(), timeout)
-	defer cancel()
 
 	var flightErr error
 	defer func() {
@@ -405,12 +465,17 @@ func (s *Service) runFlight(locID, formattedCity string, allowCacheWrite bool, f
 		s.finishFlight(locID, f, flightErr)
 	}()
 
+	if err := flightCtx.Err(); err != nil {
+		flightErr = err
+		return
+	}
+
 	flightErr = s.executeGenerationPipeline(flightCtx, locID, formattedCity, allowCacheWrite, f.broadcast)
 }
 
-func (s *Service) streamFlight(ctx context.Context, f *weatherFlight, sub *flightSubscriber, replay []flightEvent, sendStatus StatusCallback) error {
+func (s *Service) streamFlight(ctx context.Context, locID string, f *weatherFlight, sub *flightSubscriber, replay []flightEvent, sendStatus StatusCallback) error {
 	handleCtxDone := func() error {
-		f.unsubscribe(sub)
+		s.unsubscribeFlight(locID, f, sub)
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 			sendStatus("error", "Request timed out.")
 		}
@@ -453,6 +518,7 @@ func (s *Service) executeGenerationPipeline(ctx context.Context, locID, formatte
 			resp := WeatherResponse{
 				City:        formattedCity,
 				ImageURL:    cachedLoc.ImageURL,
+				AltText:     cachedLoc.AltText,
 				LastUpdated: cachedLoc.LastUpdated,
 			}
 			jsonData, _ := json.Marshal(resp)
@@ -464,44 +530,76 @@ func (s *Service) executeGenerationPipeline(ctx context.Context, locID, formatte
 		}
 	}
 
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
 	// Generate Image
 	sendStatus("status", fmt.Sprintf("Getting a banana image of the weather for %s...", formattedCity))
 
 	// Use formattedCity to ensure the AI gets the full context
 	// Defaulting to Random prompt style (0) for standard web flow
-	imgBase64, err := s.GenAI.GenerateImage(ctx, formattedCity, "", 0)
+	imgBytes, mimeType, altText, err := s.GenAI.GenerateImage(ctx, formattedCity, "", 0)
 	if err != nil {
+		if errors.Is(err, context.Canceled) {
+			log.Printf("Weather flight canceled during image generation for %q", formattedCity)
+			return err
+		}
 		log.Printf("Error generating image for %q: %v", formattedCity, err)
 		sendStatus("error", "Failed to generate image for location.")
 		return err
 	}
-	log.Printf("Successfully generated image for: %q", formattedCity)
+	log.Printf("Successfully generated image for: %q (%d bytes, %s)", formattedCity, len(imgBytes), mimeType)
 
-	// Send Image to Frontend immediately (Base64)
-	resp := WeatherResponse{
-		City:        formattedCity,
-		ImageBase64: imgBase64,
-		LastUpdated: time.Now(),
-	}
-	jsonData, _ := json.Marshal(resp)
-	sendStatus("result", string(jsonData))
-
-	// Generate Video (If Storage is available)
+	// If Storage is unavailable, fall back to broadcasting base64 inline and skip video generation.
 	if s.Storage == nil {
-		log.Printf("Storage service not available, skipping video generation.")
+		log.Printf("Storage service not available, falling back to inline base64 and skipping video generation.")
+		resp := WeatherResponse{
+			City:        formattedCity,
+			ImageBase64: base64.StdEncoding.EncodeToString(imgBytes),
+			AltText:     altText,
+			LastUpdated: time.Now(),
+		}
+		jsonData, _ := json.Marshal(resp)
+		sendStatus("result", string(jsonData))
 		return nil
 	}
 
 	sendStatus("status", "Preparing for animation...")
 
-	// Upload Image
-	fileName := fmt.Sprintf("image_%d.png", time.Now().UnixNano())
-	gsURI, publicImageURL, err := s.Storage.UploadImage(ctx, imgBase64, fileName)
+	// Upload raw image bytes to GCS first so SSE broadcasts only a compact image_url.
+	fileName := fmt.Sprintf("image_%d%s", time.Now().UnixNano(), genai.ImageExtensionForMIME(mimeType))
+	gsURI, publicImageURL, err := s.Storage.UploadImage(ctx, imgBytes, fileName, mimeType)
 	if err != nil {
-		log.Printf("Failed to upload image for video gen: %v", err)
-		// We don't error out the user here, they have the image. just log it.
+		if errors.Is(err, context.Canceled) {
+			log.Printf("Weather flight canceled during image upload for %q", formattedCity)
+			return err
+		}
+		log.Printf("Failed to upload image to storage, falling back to inline base64: %v", err)
+		resp := WeatherResponse{
+			City:        formattedCity,
+			ImageBase64: base64.StdEncoding.EncodeToString(imgBytes),
+			AltText:     altText,
+			LastUpdated: time.Now(),
+		}
+		jsonData, _ := json.Marshal(resp)
+		sendStatus("result", string(jsonData))
 		return nil
 	}
+
+	// Release raw image bytes before broadcasting and entering the Veo polling loop.
+	imgBytes = nil
+
+	// Broadcast compact URL-only result event to frontend.
+	now := time.Now()
+	resp := WeatherResponse{
+		City:        formattedCity,
+		ImageURL:    publicImageURL,
+		AltText:     altText,
+		LastUpdated: now,
+	}
+	jsonData, _ := json.Marshal(resp)
+	sendStatus("result", string(jsonData))
 
 	// Upsert DB with Image URL (Partial Save)
 	currentLoc := database.Location{
@@ -509,8 +607,9 @@ func (s *Service) executeGenerationPipeline(ctx context.Context, locID, formatte
 		Name:        formattedCity,
 		CityQuery:   formattedCity,
 		ImageURL:    publicImageURL,
+		AltText:     altText,
 		IsPreset:    false,
-		LastUpdated: time.Now(),
+		LastUpdated: now,
 	}
 	if allowCacheWrite {
 		if err := s.upsertCachedLocation(ctx, currentLoc); err != nil {
@@ -518,11 +617,19 @@ func (s *Service) executeGenerationPipeline(ctx context.Context, locID, formatte
 		}
 	}
 
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
 	sendStatus("status", "Animating (Veo 3.1)... this may take a minute.")
 
 	// Call Veo
-	videoGsURI, err := s.GenAI.GenerateVideo(ctx, gsURI, "")
+	videoGsURI, err := s.GenAI.GenerateVideo(ctx, gsURI, mimeType, "")
 	if err != nil {
+		if errors.Is(err, context.Canceled) {
+			log.Printf("Weather flight canceled during video generation for %q", formattedCity)
+			return err
+		}
 		log.Printf("Veo generation failed: %v", err)
 		sendStatus("error", "Video generation failed (Beta). Enjoy the image!")
 		return nil

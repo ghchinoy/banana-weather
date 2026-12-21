@@ -8,6 +8,7 @@ import '../providers/theme_provider.dart';
 import '../widgets/accessible_icon_button.dart';
 import '../widgets/media_overlay_action_button.dart';
 import '../widgets/preset_drawer.dart';
+import '../widgets/weather_media_view.dart';
 import '../utils/download_helper.dart';
 
 class HomeScreen extends StatefulWidget {
@@ -214,134 +215,113 @@ class _HomeScreenState extends State<HomeScreen> {
             clipBehavior: Clip.hardEdge,
             child: Stack(
               children: [
-                // Image Layer
-                if (weatherProvider.imageBytes != null)
+                // Shared Media Layer (Image, Placeholder, and Video)
+                Positioned.fill(
+                  child: WeatherMediaView(
+                    imageBytes: weatherProvider.imageBytes,
+                    imageUrl: weatherProvider.imageUrl,
+                    city: weatherProvider.city,
+                    altText: weatherProvider.altText,
+                    videoController: _videoController,
+                    isVideoInitialized: isVideoInitialized,
+                  ),
+                ),
+
+                // Responsive Bottom Overlay (Status Pill + Action Buttons)
+                if (weatherProvider.isLoading ||
+                    weatherProvider.statusMessage != null ||
+                    weatherProvider.videoUrl != null ||
+                    isVideoInitialized ||
+                    (!weatherProvider.isLoading &&
+                        weatherProvider.city != null &&
+                        !weatherProvider.isPresetLoaded))
                   Positioned.fill(
-                    child: Image.memory(
-                      weatherProvider.imageBytes!,
-                      fit: BoxFit.cover,
-                    ),
-                  )
-                else if (weatherProvider.imageUrl != null)
-                  Positioned.fill(
-                    child: Image.network(
-                      weatherProvider.imageUrl!,
-                      fit: BoxFit.cover,
-                    ),
-                  )
-                else
-                  Positioned.fill(
-                    child: Image.asset(
-                      'assets/images/placeholder_vertical.png',
-                      fit: BoxFit.cover,
-                    ),
-                  ),
+                    child: LayoutBuilder(
+                      builder: (context, constraints) {
+                        final cardWidth = constraints.maxWidth;
+                        final cardHeight = constraints.maxHeight;
+                        final showStatusPill = weatherProvider.isLoading ||
+                            weatherProvider.statusMessage != null;
 
-                // Video Layer
-                if (isVideoInitialized)
-                  Positioned.fill(
-                    child: FittedBox(
-                      fit: BoxFit.cover,
-                      child: SizedBox(
-                        width: _videoController!.value.size.width,
-                        height: _videoController!.value.size.height,
-                        child: VideoPlayer(_videoController!),
-                      ),
-                    ),
-                  ),
+                        final Widget? downloadButton =
+                            weatherProvider.videoUrl != null
+                                ? MediaOverlayActionButton(
+                                    key: const Key('btn_download'),
+                                    icon: Icons.download,
+                                    tooltip: 'Download weather video',
+                                    onPressed: () => _handleDownloadVideo(
+                                      context,
+                                      weatherProvider,
+                                      colorScheme,
+                                    ),
+                                  )
+                                : null;
 
-                // Unified Status Pill
-                if (weatherProvider.isLoading || weatherProvider.statusMessage != null)
-                  Positioned(
-                    bottom: 88,
-                    left: 0,
-                    right: 0,
-                    child: _StatusPill(
-                      statusMessage: weatherProvider.statusMessage,
-                    ),
-                  ),
+                        final Widget? playPauseButton = isVideoInitialized
+                            ? MediaOverlayActionButton(
+                                key: const Key('btn_play_pause'),
+                                icon: _isPlaying
+                                    ? Icons.pause
+                                    : Icons.play_arrow,
+                                tooltip: _isPlaying
+                                    ? 'Pause background video'
+                                    : 'Play background video',
+                                onPressed: _toggleVideoPlayback,
+                              )
+                            : null;
 
-                // Regenerate Button (Bottom Right)
-                if (!weatherProvider.isLoading && weatherProvider.city != null && !weatherProvider.isPresetLoaded)
-                  Positioned(
-                    bottom: 30,
-                    right: 20,
-                    child: MediaOverlayActionButton(
-                      key: const Key('btn_regenerate'),
-                      icon: Icons.refresh,
-                      tooltip: 'Regenerate weather art',
-                      onPressed: () {
-                        weatherProvider.fetchWeather(city: weatherProvider.city!);
-                      },
-                    ),
-                  ),
+                        final Widget? regenerateButton =
+                            (!weatherProvider.isLoading &&
+                                    weatherProvider.city != null &&
+                                    !weatherProvider.isPresetLoaded)
+                                ? MediaOverlayActionButton(
+                                    key: const Key('btn_regenerate'),
+                                    icon: Icons.refresh,
+                                    tooltip: 'Regenerate weather art',
+                                    onPressed: () {
+                                      weatherProvider.fetchWeather(
+                                        city: weatherProvider.city!,
+                                      );
+                                    },
+                                  )
+                                : null;
 
-                // Play/Pause Button (Bottom Center)
-                if (isVideoInitialized)
-                  Positioned(
-                    bottom: 30,
-                    left: 0,
-                    right: 0,
-                    child: Center(
-                      child: MediaOverlayActionButton(
-                        key: const Key('btn_play_pause'),
-                        icon: _isPlaying ? Icons.pause : Icons.play_arrow,
-                        tooltip: _isPlaying
-                            ? 'Pause background video'
-                            : 'Play background video',
-                        onPressed: _toggleVideoPlayback,
-                      ),
-                    ),
-                  ),
+                        final visibleButtons = <Widget>[
+                          ?downloadButton,
+                          ?playPauseButton,
+                          ?regenerateButton,
+                        ];
 
-                // Download Button (Bottom Left)
-                if (weatherProvider.videoUrl != null)
-                  Positioned(
-                    bottom: 30,
-                    left: 20,
-                    child: MediaOverlayActionButton(
-                      key: const Key('btn_download'),
-                      icon: Icons.download,
-                      tooltip: 'Download weather video',
-                      onPressed: () async {
-                        final city = weatherProvider.city?.replaceAll(' ', '_') ?? "banana_weather";
+                        final bottomPadding = cardWidth >= 184 ? 30.0 : 16.0;
+                        final pillButtonGap = cardWidth >= 184 ? 12.0 : 8.0;
 
-                        // Use creation date or fallback to now
-                        final dt = weatherProvider.lastUpdated ?? DateTime.now();
-                        final date = dt.toIso8601String().substring(0, 10); // YYYY-MM-DD
-
-                        final filename = "${city}_$date.mp4";
-                        final screenWidth = MediaQuery.sizeOf(context).width;
-                        final snackWidth = screenWidth > 440 ? 400.0 : null;
-                        final messenger = ScaffoldMessenger.of(context);
-
-                        messenger.showSnackBar(
-                          SnackBar(
-                            content: Text("Downloading $filename..."),
-                            duration: const Duration(seconds: 2),
-                            width: snackWidth,
+                        return Align(
+                          alignment: Alignment.bottomCenter,
+                          child: Padding(
+                            padding: EdgeInsets.only(bottom: bottomPadding),
+                            child: Column(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                if (showStatusPill)
+                                  _StatusPill(
+                                    statusMessage:
+                                        weatherProvider.statusMessage,
+                                    maxHeight: cardHeight * 0.45,
+                                  ),
+                                if (showStatusPill && visibleButtons.isNotEmpty)
+                                  SizedBox(height: pillButtonGap),
+                                if (visibleButtons.isNotEmpty)
+                                  _buildOverlayActionBar(
+                                    cardWidth: cardWidth,
+                                    downloadButton: downloadButton,
+                                    playPauseButton: playPauseButton,
+                                    regenerateButton: regenerateButton,
+                                    visibleButtons: visibleButtons,
+                                  ),
+                              ],
+                            ),
                           ),
                         );
-
-                        try {
-                          await downloadFile(weatherProvider.videoUrl!, filename);
-                        } catch (_) {
-                          if (context.mounted) {
-                            messenger.showSnackBar(
-                              SnackBar(
-                                content: Text(
-                                  "Failed to download video. Please try again.",
-                                  style: TextStyle(
-                                    color: colorScheme.onErrorContainer,
-                                  ),
-                                ),
-                                duration: const Duration(seconds: 3),
-                                backgroundColor: colorScheme.errorContainer,
-                                width: snackWidth,
-                              ),
-                            );
-                          }
-                        }
                       },
                     ),
                   ),
@@ -385,12 +365,112 @@ class _HomeScreenState extends State<HomeScreen> {
       ),
     );
   }
+
+  Widget _buildOverlayActionBar({
+    required double cardWidth,
+    required Widget? downloadButton,
+    required Widget? playPauseButton,
+    required Widget? regenerateButton,
+    required List<Widget> visibleButtons,
+  }) {
+    if (cardWidth >= 184) {
+      return Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 20),
+        child: Row(
+          children: [
+            Expanded(
+              child: Align(
+                alignment: Alignment.centerLeft,
+                child: downloadButton ?? const SizedBox.shrink(),
+              ),
+            ),
+            playPauseButton ?? const SizedBox.shrink(),
+            Expanded(
+              child: Align(
+                alignment: Alignment.centerRight,
+                child: regenerateButton ?? const SizedBox.shrink(),
+              ),
+            ),
+          ],
+        ),
+      );
+    }
+
+    if (cardWidth >= 160) {
+      return Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 8),
+        child: Row(
+          mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+          children: visibleButtons,
+        ),
+      );
+    }
+
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 8),
+      child: Wrap(
+        alignment: WrapAlignment.center,
+        spacing: 8,
+        runSpacing: 8,
+        children: visibleButtons,
+      ),
+    );
+  }
+
+  Future<void> _handleDownloadVideo(
+    BuildContext context,
+    WeatherProvider weatherProvider,
+    ColorScheme colorScheme,
+  ) async {
+    final city = weatherProvider.city?.replaceAll(' ', '_') ?? "banana_weather";
+
+    // Use creation date or fallback to now
+    final dt = weatherProvider.lastUpdated ?? DateTime.now();
+    final date = dt.toIso8601String().substring(0, 10); // YYYY-MM-DD
+
+    final filename = "${city}_$date.mp4";
+    final screenWidth = MediaQuery.sizeOf(context).width;
+    final snackWidth = screenWidth > 440 ? 400.0 : null;
+    final messenger = ScaffoldMessenger.of(context);
+
+    messenger.showSnackBar(
+      SnackBar(
+        content: Text("Downloading $filename..."),
+        duration: const Duration(seconds: 2),
+        width: snackWidth,
+      ),
+    );
+
+    try {
+      await downloadFile(weatherProvider.videoUrl!, filename);
+    } catch (_) {
+      if (context.mounted) {
+        messenger.showSnackBar(
+          SnackBar(
+            content: Text(
+              "Failed to download video. Please try again.",
+              style: TextStyle(
+                color: colorScheme.onErrorContainer,
+              ),
+            ),
+            duration: const Duration(seconds: 3),
+            backgroundColor: colorScheme.errorContainer,
+            width: snackWidth,
+          ),
+        );
+      }
+    }
+  }
 }
 
 class _StatusPill extends StatefulWidget {
   final String? statusMessage;
+  final double? maxHeight;
 
-  const _StatusPill({required this.statusMessage});
+  const _StatusPill({
+    required this.statusMessage,
+    this.maxHeight,
+  });
 
   @override
   State<_StatusPill> createState() => _StatusPillState();
@@ -482,61 +562,70 @@ class _StatusPillState extends State<_StatusPill> {
   Widget build(BuildContext context) {
     final isPaused = _isPaused(context);
 
-    return Center(
-      child: Container(
-        margin: const EdgeInsets.symmetric(horizontal: 16),
-        padding: const EdgeInsets.fromLTRB(16, 0, 4, 0),
-        decoration: BoxDecoration(
-          color: Colors.black.withValues(alpha: 0.6),
-          borderRadius: BorderRadius.circular(24),
-          border: Border.all(color: Colors.white10),
-        ),
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            SizedBox(
-              width: 16,
-              height: 16,
-              child: isPaused
-                  ? const Icon(
-                      Icons.pending_outlined,
-                      size: 16,
-                      color: Colors.yellowAccent,
-                    )
-                  : const CircularProgressIndicator(
-                      color: Colors.yellowAccent,
-                      strokeWidth: 2,
-                    ),
-            ),
-            const SizedBox(width: 10),
-            Flexible(
-              child: Text(
-                _isAnimating
-                    ? "Animating (Veo 3.1)... $_currentPhrase"
-                    : (widget.statusMessage ?? "Loading..."),
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: GoogleFonts.lato(
-                  color: Colors.white,
-                  fontSize: 12,
-                  fontWeight: FontWeight.w500,
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 12),
+      child: Center(
+        child: Container(
+          constraints: widget.maxHeight != null
+              ? BoxConstraints(maxHeight: widget.maxHeight!)
+              : null,
+          padding: const EdgeInsets.fromLTRB(16, 0, 4, 0),
+          decoration: BoxDecoration(
+            color: Colors.black.withValues(alpha: 0.6),
+            borderRadius: BorderRadius.circular(24),
+            border: Border.all(color: Colors.white10),
+          ),
+          child: SingleChildScrollView(
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                SizedBox(
+                  width: 16,
+                  height: 16,
+                  child: isPaused
+                      ? const Icon(
+                          Icons.pending_outlined,
+                          size: 16,
+                          color: Colors.yellowAccent,
+                        )
+                      : const CircularProgressIndicator(
+                          color: Colors.yellowAccent,
+                          strokeWidth: 2,
+                        ),
                 ),
-              ),
+                const SizedBox(width: 10),
+                Flexible(
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 8),
+                    child: Text(
+                      _isAnimating
+                          ? "Animating (Veo 3.1)... $_currentPhrase"
+                          : (widget.statusMessage ?? "Loading..."),
+                      softWrap: true,
+                      style: GoogleFonts.lato(
+                        color: Colors.white,
+                        fontSize: 12,
+                        fontWeight: FontWeight.w500,
+                      ),
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 4),
+                AccessibleIconButton(
+                  key: const Key('btn_status_pill_pause_resume'),
+                  label: isPaused
+                      ? 'Resume status updates'
+                      : 'Pause status updates',
+                  icon: Icon(
+                    isPaused ? Icons.play_arrow : Icons.pause,
+                    color: Colors.white,
+                    size: 18,
+                  ),
+                  onPressed: () => _togglePaused(isPaused),
+                ),
+              ],
             ),
-            const SizedBox(width: 4),
-            AccessibleIconButton(
-              key: const Key('btn_status_pill_pause_resume'),
-              label: isPaused
-                  ? 'Resume status updates'
-                  : 'Pause status updates',
-              icon: Icon(
-                isPaused ? Icons.play_arrow : Icons.pause,
-                color: Colors.white,
-                size: 18,
-              ),
-              onPressed: () => _togglePaused(isPaused),
-            ),
-          ],
+          ),
         ),
       ),
     );
