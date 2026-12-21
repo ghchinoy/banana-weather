@@ -39,6 +39,9 @@ func TestLoad(t *testing.T) {
 	if cfg.VeoVideoModel != DefaultVideoModel {
 		t.Errorf("Load(VEO_MODEL=%q).VeoVideoModel = %q, want %q", "", cfg.VeoVideoModel, DefaultVideoModel)
 	}
+	if cfg.ImageCompressionQuality != DefaultImageCompressionQuality {
+		t.Errorf("Load(defaults).ImageCompressionQuality = %d, want %d", cfg.ImageCompressionQuality, DefaultImageCompressionQuality)
+	}
 	if cfg.WeatherRatePerMin != DefaultWeatherRatePerMin {
 		t.Errorf("Load(defaults).WeatherRatePerMin = %v, want %v", cfg.WeatherRatePerMin, DefaultWeatherRatePerMin)
 	}
@@ -139,10 +142,14 @@ func TestLoadProtectionOverrides(t *testing.T) {
 	os.Setenv("PRESETS_RATE_LIMIT_BURST", "30")
 	os.Setenv("MAX_CONCURRENT_WEATHER", "15")
 	os.Setenv("WEATHER_HANDLER_TIMEOUT", "90s")
+	os.Setenv("IMAGE_COMPRESSION_QUALITY", "75")
 
 	cfg, err := Load()
 	if err != nil {
 		t.Fatalf("Load(overrides) error = %v, want nil", err)
+	}
+	if cfg.ImageCompressionQuality != 75 {
+		t.Errorf("Load(IMAGE_COMPRESSION_QUALITY=75).ImageCompressionQuality = %d, want 75", cfg.ImageCompressionQuality)
 	}
 	if cfg.WeatherRatePerMin != 12 {
 		t.Errorf("Load(WEATHER_RATE_LIMIT_PER_MIN=12).WeatherRatePerMin = %v, want 12", cfg.WeatherRatePerMin)

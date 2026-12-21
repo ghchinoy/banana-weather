@@ -532,11 +532,11 @@ func (r *countingRepo) reset() {
 
 type noopGenAI struct{}
 
-func (noopGenAI) GenerateImage(ctx context.Context, city, extra string, mode int) (string, string, error) {
-	return "", "", errors.New("should not generate on cache hit")
+func (noopGenAI) GenerateImage(ctx context.Context, city, extra string, mode int) ([]byte, string, string, error) {
+	return nil, "", "", errors.New("should not generate on cache hit")
 }
 
-func (noopGenAI) GenerateVideo(ctx context.Context, inputURI, prompt string) (string, error) {
+func (noopGenAI) GenerateVideo(ctx context.Context, inputURI, mimeType, prompt string) (string, error) {
 	return "", errors.New("should not generate video on cache hit")
 }
 

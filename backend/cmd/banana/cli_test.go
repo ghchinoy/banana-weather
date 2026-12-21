@@ -99,7 +99,7 @@ type fakeMediaGenerator struct {
 	calls     atomic.Int32
 }
 
-func (f *fakeMediaGenerator) GenerateImage(ctx context.Context, city string, extraContext string, promptMode int) (string, string, error) {
+func (f *fakeMediaGenerator) GenerateImage(ctx context.Context, city string, extraContext string, promptMode int) ([]byte, string, string, error) {
 	f.calls.Add(1)
 	cur := f.active.Add(1)
 	for {
@@ -117,18 +117,18 @@ func (f *fakeMediaGenerator) GenerateImage(ctx context.Context, city string, ext
 	if f.delay > 0 {
 		select {
 		case <-ctx.Done():
-			return "", "", ctx.Err()
+			return nil, "", "", ctx.Err()
 		case <-time.After(f.delay):
 		}
 	}
 
 	if f.failCity != "" && city == f.failCity {
-		return "", "", errors.New("simulated image generation failure")
+		return nil, "", "", errors.New("simulated image generation failure")
 	}
-	return "ZmFrZS1pbWFnZQ==", "fake alt text for " + city, nil
+	return []byte("fake-image"), "image/jpeg", "fake alt text for " + city, nil
 }
 
-func (f *fakeMediaGenerator) GenerateVideo(ctx context.Context, inputImageURI string, prompt string) (string, error) {
+func (f *fakeMediaGenerator) GenerateVideo(ctx context.Context, inputImageURI string, inputImageMIMEType string, prompt string) (string, error) {
 	return "gs://test-bucket/videos/" + filepath.Base(inputImageURI) + ".mp4", nil
 }
 
@@ -136,7 +136,7 @@ type fakeImageUploader struct {
 	calls atomic.Int32
 }
 
-func (f *fakeImageUploader) UploadImage(ctx context.Context, imageBase64 string, fileName string) (string, string, error) {
+func (f *fakeImageUploader) UploadImage(ctx context.Context, data []byte, fileName string, mimeType string) (string, string, error) {
 	f.calls.Add(1)
 	return "gs://test-bucket/" + fileName, "https://storage.googleapis.com/test-bucket/" + fileName, nil
 }
