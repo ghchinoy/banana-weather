@@ -8,6 +8,7 @@ import '../providers/theme_provider.dart';
 import '../widgets/accessible_icon_button.dart';
 import '../widgets/media_overlay_action_button.dart';
 import '../widgets/preset_drawer.dart';
+import '../widgets/weather_media_view.dart';
 import '../utils/download_helper.dart';
 
 class HomeScreen extends StatefulWidget {
@@ -214,41 +215,17 @@ class _HomeScreenState extends State<HomeScreen> {
             clipBehavior: Clip.hardEdge,
             child: Stack(
               children: [
-                // Image Layer
-                if (weatherProvider.imageBytes != null)
-                  Positioned.fill(
-                    child: Image.memory(
-                      weatherProvider.imageBytes!,
-                      fit: BoxFit.cover,
-                    ),
-                  )
-                else if (weatherProvider.imageUrl != null)
-                  Positioned.fill(
-                    child: Image.network(
-                      weatherProvider.imageUrl!,
-                      fit: BoxFit.cover,
-                    ),
-                  )
-                else
-                  Positioned.fill(
-                    child: Image.asset(
-                      'assets/images/placeholder_vertical.png',
-                      fit: BoxFit.cover,
-                    ),
+                // Shared Media Layer (Image, Placeholder, and Video)
+                Positioned.fill(
+                  child: WeatherMediaView(
+                    imageBytes: weatherProvider.imageBytes,
+                    imageUrl: weatherProvider.imageUrl,
+                    city: weatherProvider.city,
+                    altText: weatherProvider.altText,
+                    videoController: _videoController,
+                    isVideoInitialized: isVideoInitialized,
                   ),
-
-                // Video Layer
-                if (isVideoInitialized)
-                  Positioned.fill(
-                    child: FittedBox(
-                      fit: BoxFit.cover,
-                      child: SizedBox(
-                        width: _videoController!.value.size.width,
-                        height: _videoController!.value.size.height,
-                        child: VideoPlayer(_videoController!),
-                      ),
-                    ),
-                  ),
+                ),
 
                 // Responsive Bottom Overlay (Status Pill + Action Buttons)
                 if (weatherProvider.isLoading ||

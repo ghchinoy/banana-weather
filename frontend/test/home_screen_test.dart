@@ -81,6 +81,52 @@ void main() {
     GoogleFonts.config.allowRuntimeFetching = false;
   });
 
+  group('HomeScreen cold-start placeholder', () {
+    testWidgets(
+      'renders optimized WebP placeholder asset on cold start',
+      (WidgetTester tester) async {
+        tester.view.physicalSize = const Size(1280, 900);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+
+        final weatherProvider = _TestWeatherProvider();
+        final themeProvider = ThemeProvider();
+
+        await tester.pumpWidget(
+          MultiProvider(
+            providers: [
+              ChangeNotifierProvider<WeatherProvider>.value(
+                value: weatherProvider,
+              ),
+              ChangeNotifierProvider<ThemeProvider>.value(
+                value: themeProvider,
+              ),
+            ],
+            child: const MaterialApp(
+              home: HomeScreen(),
+            ),
+          ),
+        );
+
+        final imageFinder = find.byType(Image);
+        expect(imageFinder, findsOneWidget);
+
+        final imageWidget = tester.widget<Image>(imageFinder);
+        expect(imageWidget.fit, BoxFit.cover);
+        expect(imageWidget.image, isA<AssetImage>());
+        expect(
+          (imageWidget.image as AssetImage).assetName,
+          'assets/images/placeholder_vertical.webp',
+        );
+
+        await tester.pumpWidget(const SizedBox.shrink());
+        weatherProvider.dispose();
+        themeProvider.dispose();
+      },
+    );
+  });
+
   group('HomeScreen status timer isolation and cached image rendering', () {
     testWidgets(
       'decodes base64 once and does not rebuild Image.memory across 15 timer ticks (60s)',

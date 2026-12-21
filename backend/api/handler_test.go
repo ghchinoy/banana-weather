@@ -8,6 +8,7 @@ import (
 	"log"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -37,18 +38,24 @@ func (f *fakeMaps) GetCityLocation(ctx context.Context, city string) (string, fl
 }
 
 type fakeGenAI struct {
-	imageBase64 string
-	videoURI    string
-	err         error
-	imageCalls  int
-	videoCalls  int
+	imageBytes []byte
+	imageMIME  string
+	altText    string
+	videoURI   string
+	err        error
+	imageCalls int
+	videoCalls int
 }
 
-func (f *fakeGenAI) GenerateImage(ctx context.Context, city, extra string, mode int) (string, error) {
+func (f *fakeGenAI) GenerateImage(ctx context.Context, city, extra string, mode int) ([]byte, string, string, error) {
 	f.imageCalls++
-	return f.imageBase64, f.err
+	mime := f.imageMIME
+	if mime == "" {
+		mime = "image/jpeg"
+	}
+	return f.imageBytes, mime, f.altText, f.err
 }
-func (f *fakeGenAI) GenerateVideo(ctx context.Context, inputURI, prompt string) (string, error) {
+func (f *fakeGenAI) GenerateVideo(ctx context.Context, inputURI, mimeType, prompt string) (string, error) {
 	f.videoCalls++
 	return f.videoURI, f.err
 }
@@ -59,7 +66,7 @@ type fakeStorage struct {
 	err       error
 }
 
-func (f *fakeStorage) UploadImage(ctx context.Context, data, name string) (string, string, error) {
+func (f *fakeStorage) UploadImage(ctx context.Context, data []byte, name string, mimeType string) (string, string, error) {
 	return f.gsURI, f.publicURL, f.err
 }
 
@@ -137,11 +144,11 @@ func firstEvent(events []sseEvent, name string) (sseEvent, bool) {
 }
 
 func TestHandleGetWeather_CacheMiss_SSEStream(t *testing.T) {
-	genai := &fakeGenAI{imageBase64: "base64data", videoURI: "gs://bucket/video.mp4"}
+	genai := &fakeGenAI{imageBytes: []byte("raw-jpeg-bytes"), imageMIME: "image/jpeg", videoURI: "gs://bucket/video.mp4"}
 	svc := weather.NewService(
 		&fakeMaps{resolvedCity: "London, UK"},
 		genai,
-		&fakeStorage{publicURL: "http://storage/image.png", gsURI: "gs://bucket/image.png"},
+		&fakeStorage{publicURL: "https://storage.googleapis.com/bucket/image.jpg", gsURI: "gs://bucket/image.jpg"},
 		&fakeDB{err: fmt.Errorf("not found")}, // cache miss
 	)
 	h := &Handler{Weather: svc}
@@ -169,10 +176,13 @@ func TestHandleGetWeather_CacheMiss_SSEStream(t *testing.T) {
 		t.Fatalf("HandleGetWeather(city=London) event sequence = %v, want subsequence [status result video]", names)
 	}
 
-	// The result event carries a JSON WeatherResponse for the generated image.
+	// The result event carries a compact URL-only JSON WeatherResponse for the generated image.
 	result, ok := firstEvent(events, "result")
 	if !ok {
 		t.Fatalf("HandleGetWeather(city=London) missing result event in sequence %v", names)
+	}
+	if len(result.data) >= 512 {
+		t.Errorf("HandleGetWeather(city=London) result payload size = %d bytes, want < 512", len(result.data))
 	}
 	var resp weather.WeatherResponse
 	if err := json.Unmarshal([]byte(result.data), &resp); err != nil {
@@ -181,8 +191,11 @@ func TestHandleGetWeather_CacheMiss_SSEStream(t *testing.T) {
 	if resp.City != "London, UK" {
 		t.Errorf("HandleGetWeather(city=London) result city = %q, want %q", resp.City, "London, UK")
 	}
-	if resp.ImageBase64 != "base64data" {
-		t.Errorf("HandleGetWeather(city=London) result image_base64 = %q, want %q", resp.ImageBase64, "base64data")
+	if resp.ImageURL != "https://storage.googleapis.com/bucket/image.jpg" {
+		t.Errorf("HandleGetWeather(city=London) result image_url = %q, want %q", resp.ImageURL, "https://storage.googleapis.com/bucket/image.jpg")
+	}
+	if resp.ImageBase64 != "" {
+		t.Errorf("HandleGetWeather(city=London) result image_base64 = %q, want empty on GCS happy path", resp.ImageBase64)
 	}
 
 	// The video event carries the public HTTPS URL derived from the gs:// URI.
@@ -394,17 +407,17 @@ type slowGenAI struct {
 	imageCalls atomic.Int32
 }
 
-func (s *slowGenAI) GenerateImage(ctx context.Context, city, extra string, mode int) (string, error) {
+func (s *slowGenAI) GenerateImage(ctx context.Context, city, extra string, mode int) ([]byte, string, string, error) {
 	s.imageCalls.Add(1)
 	select {
 	case <-time.After(s.delay):
-		return "base64data", nil
+		return []byte("raw-jpeg-bytes"), "image/jpeg", "", nil
 	case <-ctx.Done():
-		return "", ctx.Err()
+		return nil, "", "", ctx.Err()
 	}
 }
 
-func (s *slowGenAI) GenerateVideo(ctx context.Context, inputURI, prompt string) (string, error) {
+func (s *slowGenAI) GenerateVideo(ctx context.Context, inputURI, mimeType, prompt string) (string, error) {
 	return "gs://bucket/video.mp4", nil
 }
 
@@ -453,6 +466,7 @@ func TestMountAPIRoutes_CoalescesAcrossIPsAndRateLimitsSingleIP(t *testing.T) {
 		PresetsRatePerMin:    60,
 		PresetsRateBurst:     10,
 		MaxConcurrentWeather: 10,
+		TrustedProxyCIDRs:    []netip.Prefix{netip.MustParsePrefix("192.0.2.0/24")},
 	})
 	defer cleanup()
 
@@ -543,7 +557,7 @@ func TestHandleGetWeather_StaleCuratedPreset_PreservesPreset(t *testing.T) {
 			origPreset.ID: origPreset,
 		},
 	}
-	genai := &fakeGenAI{imageBase64: "generatedbase64", videoURI: "gs://bucket/generated.mp4"}
+	genai := &fakeGenAI{imageBytes: []byte("generated"), imageMIME: "image/jpeg", videoURI: "gs://bucket/generated.mp4"}
 	storage := &fakeStorage{publicURL: "https://storage.googleapis.com/bucket/generated.png", gsURI: "gs://bucket/generated.png"}
 	svc := weather.NewService(&fakeMaps{resolvedCity: "Singapore"}, genai, storage, repo)
 	h := &Handler{Weather: svc}
@@ -586,5 +600,101 @@ func TestHandleGetWeather_StaleCuratedPreset_PreservesPreset(t *testing.T) {
 	}
 	if !stored.IsPreset || stored.Category != "Cities" {
 		t.Errorf("stored preset mutated: %+v", stored)
+	}
+}
+
+type fakePresetsRepo struct {
+	presets []database.Location
+	err     error
+}
+
+func (f *fakePresetsRepo) GetPresets(ctx context.Context) ([]database.Location, error) {
+	return f.presets, f.err
+}
+
+func TestHandleGetPresets_AltTextOptional(t *testing.T) {
+	h := &Handler{
+		DB: &fakePresetsRepo{
+			presets: []database.Location{
+				{
+					ID:       "sf",
+					Name:     "San Francisco",
+					ImageURL: "https://example.com/sf.png",
+					VideoURL: "https://example.com/sf.mp4",
+					AltText:  "Foggy 58°F in San Francisco with a miniature Golden Gate Bridge.",
+					IsPreset: true,
+				},
+				{
+					ID:       "arrakis",
+					Name:     "Arrakis",
+					ImageURL: "https://example.com/arrakis.png",
+					VideoURL: "https://example.com/arrakis.mp4",
+					IsPreset: true,
+				},
+			},
+		},
+	}
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/api/presets", nil)
+	h.HandleGetPresets(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/presets status = %d, want 200", rec.Code)
+	}
+
+	var raw []map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &raw); err != nil {
+		t.Fatalf("unmarshal presets JSON: %v", err)
+	}
+	if len(raw) != 2 {
+		t.Fatalf("len(presets) = %d, want 2", len(raw))
+	}
+	if got := raw[0]["alt_text"]; got != "Foggy 58°F in San Francisco with a miniature Golden Gate Bridge." {
+		t.Errorf("preset[0].alt_text = %v, want alt text string", got)
+	}
+	if _, exists := raw[1]["alt_text"]; exists {
+		t.Errorf("preset[1] unexpectedly included alt_text key: %v", raw[1]["alt_text"])
+	}
+}
+
+func TestHandleGetWeather_IncludesAltTextInSSEResult(t *testing.T) {
+	wantAlt := "Crisp 64°F and partly cloudy in Seattle with the miniature Space Needle."
+	genai := &fakeGenAI{
+		imageBytes: []byte("imgbytes"),
+		altText:    wantAlt,
+		videoURI:   "gs://bucket/seattle.mp4",
+	}
+	storage := &fakeStorage{
+		publicURL: "https://storage.googleapis.com/bucket/seattle.png",
+		gsURI:     "gs://bucket/seattle.png",
+	}
+	svc := weather.NewService(
+		&fakeMaps{resolvedCity: "Seattle, WA"},
+		genai,
+		storage,
+		&fakeDB{err: database.ErrNotFound},
+	)
+	h := &Handler{Weather: svc}
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/api/weather?city=Seattle", nil)
+	h.HandleGetWeather(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/weather status = %d, want 200", rec.Code)
+	}
+
+	events := parseSSE(t, rec.Body.String())
+	result, ok := firstEvent(events, "result")
+	if !ok {
+		t.Fatalf("missing result event in %v", eventNames(events))
+	}
+	var resp weather.WeatherResponse
+	if err := json.Unmarshal([]byte(result.data), &resp); err != nil {
+		t.Fatalf("invalid result JSON: %v", err)
+	}
+	if resp.AltText != wantAlt {
+		t.Errorf("result alt_text = %q, want %q", resp.AltText, wantAlt)
 	}
 }
