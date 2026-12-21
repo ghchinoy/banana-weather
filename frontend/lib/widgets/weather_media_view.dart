@@ -9,7 +9,7 @@ import 'package:video_player/video_player.dart';
 ///   node with a descriptive text alternative (WCAG G94, ARIA6, G100).
 class WeatherMediaView extends StatelessWidget {
   static const String placeholderAssetPath =
-      'assets/images/placeholder_vertical.png';
+      'assets/images/placeholder_vertical.webp';
 
   const WeatherMediaView({
     super.key,
