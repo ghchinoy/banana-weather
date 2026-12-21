@@ -57,6 +57,73 @@ func TestLoad(t *testing.T) {
 	if cfg.WeatherHandlerTimeout != DefaultWeatherHandlerTimeout {
 		t.Errorf("Load(defaults).WeatherHandlerTimeout = %v, want %v", cfg.WeatherHandlerTimeout, DefaultWeatherHandlerTimeout)
 	}
+	if len(cfg.TrustedProxyCIDRs) != 0 {
+		t.Errorf("Load(defaults).TrustedProxyCIDRs = %v, want empty", cfg.TrustedProxyCIDRs)
+	}
+	if cfg.TrustedProxyHops != 0 {
+		t.Errorf("Load(defaults).TrustedProxyHops = %d, want 0", cfg.TrustedProxyHops)
+	}
+}
+
+func TestLoadTrustedProxyConfig(t *testing.T) {
+	os.Clearenv()
+	t.Cleanup(os.Clearenv)
+
+	os.Setenv("GOOGLE_CLOUD_PROJECT", "test-project")
+	os.Setenv("GENMEDIA_BUCKET", "test-bucket")
+	os.Setenv("GOOGLE_MAPS_API_KEY", "test-key")
+	os.Setenv("TRUSTED_PROXY_CIDRS", " 169.254.0.0/16, 10.0.0.1 , ::1/128, ::ffff:192.0.2.0/120 ")
+	os.Setenv("TRUSTED_PROXY_HOPS", "1")
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load(trusted proxies) error = %v, want nil", err)
+	}
+	if cfg.TrustedProxyHops != 1 {
+		t.Errorf("TrustedProxyHops = %d, want 1", cfg.TrustedProxyHops)
+	}
+	wantCIDRs := []string{"169.254.0.0/16", "10.0.0.1/32", "::1/128", "192.0.2.0/24"}
+	if len(cfg.TrustedProxyCIDRs) != len(wantCIDRs) {
+		t.Fatalf("len(TrustedProxyCIDRs) = %d (%v), want %d (%v)", len(cfg.TrustedProxyCIDRs), cfg.TrustedProxyCIDRs, len(wantCIDRs), wantCIDRs)
+	}
+	for i, want := range wantCIDRs {
+		if got := cfg.TrustedProxyCIDRs[i].String(); got != want {
+			t.Errorf("TrustedProxyCIDRs[%d] = %q, want %q", i, got, want)
+		}
+	}
+}
+
+func TestLoadTrustedProxyConfigErrors(t *testing.T) {
+	cases := []struct {
+		name  string
+		cidrs string
+		hops  string
+	}{
+		{name: "invalid cidr", cidrs: "10.0.0.0/8,not-a-cidr"},
+		{name: "negative hops", hops: "-1"},
+		{name: "non-integer hops", hops: "two"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			os.Clearenv()
+			t.Cleanup(os.Clearenv)
+
+			os.Setenv("GOOGLE_CLOUD_PROJECT", "test-project")
+			os.Setenv("GENMEDIA_BUCKET", "test-bucket")
+			os.Setenv("GOOGLE_MAPS_API_KEY", "test-key")
+			if tc.cidrs != "" {
+				os.Setenv("TRUSTED_PROXY_CIDRS", tc.cidrs)
+			}
+			if tc.hops != "" {
+				os.Setenv("TRUSTED_PROXY_HOPS", tc.hops)
+			}
+
+			if _, err := Load(); err == nil {
+				t.Errorf("Load(cidrs=%q, hops=%q) error = nil, want non-nil", tc.cidrs, tc.hops)
+			}
+		})
+	}
 }
 
 func TestLoadProtectionOverrides(t *testing.T) {
