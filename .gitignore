@@ -60,3 +60,6 @@ backend/banana
 .beads-credential-key
 .beads/proxieddb/
 *.gate.lock*
+
+# Stitch CLI local workspace pin
+.stitch.json
