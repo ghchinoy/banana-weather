@@ -66,3 +66,90 @@ func TestExtractGeneratedVideoURI(t *testing.T) {
 		t.Fatalf("extractGeneratedVideoURI(v) = %q, want %q", got, "gs://my-bucket/videos/out.mp4")
 	}
 }
+
+func TestBuildImageGenerateConfig_ModalitiesAndTools(t *testing.T) {
+	t.Run("standard model requests TEXT and IMAGE with GoogleSearch tool", func(t *testing.T) {
+		cfg := buildImageGenerateConfig("gemini-nano-banana-2.1")
+		if len(cfg.ResponseModalities) != 2 || cfg.ResponseModalities[0] != "TEXT" || cfg.ResponseModalities[1] != "IMAGE" {
+			t.Fatalf("ResponseModalities = %v, want [TEXT IMAGE]", cfg.ResponseModalities)
+		}
+		if cfg.ImageConfig == nil || cfg.ImageConfig.AspectRatio != "9:16" {
+			t.Fatalf("ImageConfig = %+v, want AspectRatio 9:16", cfg.ImageConfig)
+		}
+		if len(cfg.Tools) != 1 || cfg.Tools[0].GoogleSearch == nil {
+			t.Fatalf("Tools = %+v, want GoogleSearch enabled", cfg.Tools)
+		}
+	})
+
+	t.Run("lite model requests TEXT and IMAGE without tools", func(t *testing.T) {
+		cfg := buildImageGenerateConfig("gemini-3.1-flash-lite-image")
+		if len(cfg.ResponseModalities) != 2 || cfg.ResponseModalities[0] != "TEXT" || cfg.ResponseModalities[1] != "IMAGE" {
+			t.Fatalf("ResponseModalities = %v, want [TEXT IMAGE]", cfg.ResponseModalities)
+		}
+		if len(cfg.Tools) != 0 {
+			t.Fatalf("Tools = %+v, want empty for lite model", cfg.Tools)
+		}
+	})
+}
+
+func TestExtractAltText(t *testing.T) {
+	t.Run("extracts non-thought text and ignores thought parts", func(t *testing.T) {
+		parts := []*genai.Part{
+			{
+				Thought: true,
+				Text:    "Thinking about lighting and camera angle...",
+			},
+			{
+				Thought: false,
+				InlineData: &genai.Blob{
+					MIMEType: "image/png",
+					Data:     []byte("png-bytes"),
+				},
+			},
+			{
+				Thought: false,
+				Text:    "Sunny 72°F in San Francisco with a miniature Golden Gate Bridge rising through soft coastal mist.",
+			},
+		}
+
+		got := extractAltText(parts)
+		want := "Sunny 72°F in San Francisco with a miniature Golden Gate Bridge rising through soft coastal mist."
+		if got != want {
+			t.Fatalf("extractAltText() = %q, want %q", got, want)
+		}
+	})
+
+	t.Run("returns empty string when text part is absent or only thought text exists", func(t *testing.T) {
+		parts := []*genai.Part{
+			{
+				Thought: true,
+				Text:    "Internal reasoning only.",
+			},
+			{
+				Thought: false,
+				InlineData: &genai.Blob{
+					MIMEType: "image/png",
+					Data:     []byte("png-bytes"),
+				},
+			},
+		}
+
+		if got := extractAltText(parts); got != "" {
+			t.Fatalf("extractAltText(no non-thought text) = %q, want empty string", got)
+		}
+	})
+
+	t.Run("sanitizes markdown, newlines, and extra whitespace", func(t *testing.T) {
+		parts := []*genai.Part{
+			{
+				Text: "## **Tokyo**, 18°C\n- Light rain over miniature Shibuya Crossing.\n`Soft pastel sky.`",
+			},
+		}
+
+		got := extractAltText(parts)
+		want := "Tokyo, 18°C Light rain over miniature Shibuya Crossing. Soft pastel sky."
+		if got != want {
+			t.Fatalf("extractAltText(markdown) = %q, want %q", got, want)
+		}
+	})
+}

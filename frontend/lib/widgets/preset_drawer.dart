@@ -89,14 +89,17 @@ class _PresetDrawerState extends State<PresetDrawer> {
                   iconColor: Colors.yellowAccent,
                   children: presets.map<Widget>((preset) {
                     return ListTile(
-                      leading: ClipRRect(
-                        borderRadius: BorderRadius.circular(4),
-                        child: Image.network(
-                          preset.imageUrl,
-                          width: 40,
-                          height: 40,
-                          fit: BoxFit.cover,
-                          errorBuilder: (c, e, s) => const Icon(Icons.image, color: Colors.white54),
+                      leading: ExcludeSemantics(
+                        child: ClipRRect(
+                          borderRadius: BorderRadius.circular(4),
+                          child: Image.network(
+                            preset.imageUrl,
+                            width: 40,
+                            height: 40,
+                            fit: BoxFit.cover,
+                            excludeFromSemantics: true,
+                            errorBuilder: (c, e, s) => const Icon(Icons.image, color: Colors.white54),
+                          ),
                         ),
                       ),
                       title: Text(

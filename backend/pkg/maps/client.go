@@ -4,9 +4,11 @@ package maps
 import (
 	"container/list"
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"math"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -219,6 +221,47 @@ func reverseGeocodeKey(lat, lng float64) string {
 	return fmt.Sprintf("rev:%.2f,%.2f", roundCoord(lat), roundCoord(lng))
 }
 
+const redactedURLPlaceholder = "[redacted-url]"
+
+func sanitizeURLString(rawURL string) string {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return redactedURLPlaceholder
+	}
+	if u.RawQuery != "" {
+		q, err := url.ParseQuery(u.RawQuery)
+		if err != nil {
+			return redactedURLPlaceholder
+		}
+		for k := range q {
+			switch strings.ToLower(k) {
+			case "key", "signature":
+				q.Set(k, "REDACTED")
+			}
+		}
+		u.RawQuery = q.Encode()
+	}
+	return u.Redacted()
+}
+
+// sanitizeGeocodeError returns a copy of err with sensitive query parameters
+// (such as API key and signature) redacted from any *url.Error without mutating
+// the original error value.
+func sanitizeGeocodeError(err error) error {
+	if err == nil {
+		return nil
+	}
+	var urlErr *url.Error
+	if !errors.As(err, &urlErr) {
+		return err
+	}
+	return &url.Error{
+		Op:  urlErr.Op,
+		URL: sanitizeURLString(urlErr.URL),
+		Err: sanitizeGeocodeError(urlErr.Err),
+	}
+}
+
 // GetReverseGeocoding resolves latitude and longitude coordinates to a human-readable city name.
 func (s *Service) GetReverseGeocoding(ctx context.Context, lat, lng float64) (string, error) {
 	cacheKey := reverseGeocodeKey(lat, lng)
@@ -240,6 +283,7 @@ func (s *Service) GetReverseGeocoding(ctx context.Context, lat, lng float64) (st
 			LatLng: &maps.LatLng{Lat: lat, Lng: lng},
 		})
 		if err != nil {
+			err = sanitizeGeocodeError(err)
 			log.Printf("Reverse geocoding failed: %v", err)
 			return nil, err
 		}
@@ -331,6 +375,7 @@ func (s *Service) GetCityLocation(ctx context.Context, city string) (string, flo
 			Address: city,
 		})
 		if err != nil {
+			err = sanitizeGeocodeError(err)
 			log.Printf("Geocoding failed: %v", err)
 			return nil, err
 		}

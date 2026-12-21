@@ -60,6 +60,7 @@ type Location struct {
 	CityQuery   string    `firestore:"city_query" json:"city_query"` // Original input
 	ImageURL    string    `firestore:"image_url" json:"image_url"`
 	VideoURL    string    `firestore:"video_url" json:"video_url"`
+	AltText     string    `firestore:"alt_text,omitempty" json:"alt_text,omitempty"`
 	IsPreset    bool      `firestore:"is_preset" json:"is_preset"` // Admin managed?
 	LastUpdated time.Time `firestore:"last_updated" json:"last_updated"`
 }
